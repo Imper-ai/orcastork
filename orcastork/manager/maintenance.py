@@ -3,8 +3,9 @@
 The sweep pass re-drives stalled sessions, then calls the host's hook. Every pod runs the loop, but the
 pass takes a cluster-wide token first, so each pass runs on one pod per interval. The timer pass delivers
 due timers in a loop of its own, so a slow sweep never holds a timer back. It takes no token: each pod
-claims a share of the due timers. The host starts the runner with its manager and calls ``stop`` before
-closing the clients the runtime's adapters use.
+claims a share of the due timers. The host starts the runner with its manager. On shutdown it awaits
+``runner.stop()``, then ``manager.close()`` to cancel the runs the timer pass started, and only then closes
+the clients the runtime's adapters use.
 """
 
 from __future__ import annotations
