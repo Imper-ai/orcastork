@@ -666,6 +666,18 @@ class SessionOrchestrationManager:
         task.add_done_callback(self._drive_tasks.discard)
         await self._runtime.timers.remove(timer)
 
+    async def close(self) -> None:
+        """Cancel the runs this manager started in the background and wait for them to unwind.
+
+        The host calls it after ``MaintenanceRunner.stop()`` and before closing the clients the runtime's
+        adapters use. A cancelled run releases its lease in the orchestrator's own ``finally``, as on any
+        cancellation, and its input stays pending for a re-drive. Safe to call again, or with nothing running.
+        """
+        tasks = self._drive_tasks | self._recheck_tasks
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _drive_after_timer(self, timer: DueTimer, flow: FlowDefinition) -> None:
         try:
             await self.drive(session_id=timer.session_id, namespace_id=timer.namespace_id, flow=flow)

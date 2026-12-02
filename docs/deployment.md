@@ -190,6 +190,9 @@ What each process must do:
   someone asks; the manager does not poll on its own. `redrive_stalled` resumes the ones holding
   input no orchestrator processed, read from the inbox's pending-input index, so a schedule of a
   minute costs nothing while nothing is stuck.
+- **Shut down in order: `await runner.stop()`, then `await manager.close()`, then close Redis.**
+  `close` cancels the runs a timer pass started in the background, so none of them is still
+  running on a closed client; each releases its lease as it unwinds.
 
 ## Telemetry exporters
 
