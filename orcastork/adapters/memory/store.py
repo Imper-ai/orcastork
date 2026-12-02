@@ -54,6 +54,10 @@ class InMemoryDataPointStore:
             raise StaleEpochError(f'epoch {epoch} is stale (current {state.max_epoch})')
         state.max_epoch = epoch
 
+    def fence(self, session_id: SessionId, epoch: Epoch) -> None:
+        """Refuse a stale ``epoch`` and record a newer one, as every guarded write does (the timer store's fence)."""
+        self._guard_epoch(self._state(session_id), epoch)
+
     async def write(
         self, session_id: SessionId, data_points: Iterable[BaseDataPoint[Any]], *, epoch: Epoch
     ) -> Revision:
@@ -180,3 +184,7 @@ class InMemoryDataPointStore:
         state = self._state(session_id)
         self._guard_epoch(state, epoch)
         state.flow_fingerprint = fingerprint
+
+    async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:  # noqa: ARG002
+        # Nothing in memory expires.
+        return None

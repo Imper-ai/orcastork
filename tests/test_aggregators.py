@@ -561,6 +561,7 @@ def test_operator_context_is_final_defaults_false() -> None:
     from orcastork.datapoints import DataPointView
     from orcastork.operators.context import CapabilityView, InvocationDelta, OperatorContext
     from orcastork.operators.effects import EffectGuard
+    from orcastork.operators.timers import SessionTimers
 
     delta = InvocationDelta(frozenset(), frozenset(), frozenset(), is_first_invocation=True)
     ctx = OperatorContext(
@@ -570,6 +571,7 @@ def test_operator_context_is_final_defaults_false() -> None:
         capabilities=CapabilityView(),
         delta=delta,
         effects=EffectGuard.__new__(EffectGuard),
+        timers=SessionTimers.__new__(SessionTimers),
     )
     assert ctx.is_final is False
 

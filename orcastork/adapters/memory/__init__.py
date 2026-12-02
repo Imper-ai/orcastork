@@ -9,6 +9,7 @@ from .inbox import InMemoryInbox
 from .lock import InMemorySessionLock
 from .rate_limiter import InMemoryRateLimiter
 from .store import InMemoryDataPointStore
+from .timer_store import InMemoryTimerStore
 
 __all__ = [
     'InMemoryAuditSink',
@@ -20,4 +21,5 @@ __all__ = [
     'InMemoryInbox',
     'InMemoryRateLimiter',
     'InMemorySessionLock',
+    'InMemoryTimerStore',
 ]

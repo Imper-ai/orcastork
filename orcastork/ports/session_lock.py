@@ -10,7 +10,7 @@ single compare-and-set against the live epoch — a fenced predecessor can never
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from ..ids import Epoch, SessionId
@@ -55,6 +55,14 @@ class SessionLock(Protocol):
 
     async def is_complete(self, session_id: SessionId) -> bool:
         """Whether the session has been marked complete (a supervisor must not resume it)."""
+        ...
+
+    async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:
+        """Keep the epoch counter and the completion flag until at least ``until``, never shortening them.
+
+        The counter must outlive any state fenced by it: a successor minting from an expired counter would
+        start below the epoch the store holds, and every write it makes would be refused.
+        """
         ...
 
     async def clear_complete(self, session_id: SessionId) -> None:

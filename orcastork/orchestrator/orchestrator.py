@@ -75,7 +75,7 @@ from ..exceptions import AggregatorDeadLetteredError, CompletionTailTimeoutError
 from ..flow import FlowIdentity
 from ..graph import CircuitBreaker, backward_reachable, build_graph, find_cycles, validate_acyclic_or_bounded
 from ..ids import CapabilityId, Epoch, NamespaceId, OperatorId, Revision, SessionId
-from ..operators import Aggregator, EffectGuard, Operator, OperatorContext, RerunOn
+from ..operators import Aggregator, EffectGuard, Operator, OperatorContext, RerunOn, SessionTimers
 from ..operators.context import CapabilityView, InvocationDelta
 from ..ports.change_set import DeliveredInboxEntry, InboxEntry, PoisonInboxEntry
 from ..runtime import OrchestratorRuntime
@@ -1161,6 +1161,9 @@ class Orchestrator:
             capabilities=capabilities,
             delta=delta,
             effects=self._effect_guard(operator.operator_id, epoch),
+            timers=SessionTimers(
+                self._runtime, session_id=self._session_id, namespace_id=self._namespace_id, epoch=epoch
+            ),
             aggregation=aggregation,
             is_final=False,
         )
@@ -1323,6 +1326,9 @@ class Orchestrator:
             capabilities=capabilities,
             delta=delta,
             effects=self._effect_guard(aggregator.operator_id, epoch),
+            timers=SessionTimers(
+                self._runtime, session_id=self._session_id, namespace_id=self._namespace_id, epoch=epoch
+            ),
             aggregation=helpers,
             is_final=True,
         )

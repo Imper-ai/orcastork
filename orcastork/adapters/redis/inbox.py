@@ -23,6 +23,7 @@ drain, or through ``drop_pending`` when it completed or expired with entries unr
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import orjson
@@ -30,6 +31,7 @@ from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from ...clock import Clock, SystemClock
 from ...datapoints import BaseDataPoint, parse_data_point
 from ...exceptions import StaleEpochError, UnknownDataPointTypeError
 from ...ids import Epoch, NamespaceId, SessionId
@@ -40,7 +42,7 @@ from ...ports.change_set import (
     PoisonInboxEntry,
     QuarantinedEntry,
 )
-from .ttl import DEFAULT_STATE_TTL_MS, slide_ttl
+from .ttl import DEFAULT_STATE_TTL_MS, extend_ttl_until, slide_ttl
 
 _GROUP = 'orchestrator'
 
@@ -109,10 +111,17 @@ return acked
 """
 
 
+def encode_data_point(data_point: BaseDataPoint[Any]) -> str:
+    """The wire form of a DataPoint, read back by ``parse_data_point(orjson.loads(...))``."""
+    # The client decodes responses, so payloads flow as str — decode the orjson bytes here.
+    return orjson.dumps(data_point.model_dump(mode='json')).decode()
+
+
 class RedisStreamsInbox:
-    def __init__(self, redis: Redis, *, state_ttl_ms: int = DEFAULT_STATE_TTL_MS) -> None:
+    def __init__(self, redis: Redis, *, state_ttl_ms: int = DEFAULT_STATE_TTL_MS, clock: Clock | None = None) -> None:
         self._redis: Any = redis  # see RedisDataPointStore: redis-py's sync/async union typing
         self._state_ttl_ms = state_ttl_ms
+        self._clock = clock or SystemClock()
 
     @staticmethod
     def _stream(session_id: SessionId) -> str:
@@ -144,8 +153,7 @@ class RedisStreamsInbox:
     async def append(
         self, session_id: SessionId, data_point: BaseDataPoint[Any], *, namespace_id: NamespaceId | None = None
     ) -> str:
-        # The client decodes responses, so payloads flow as str — decode the orjson bytes here.
-        payload = orjson.dumps(data_point.model_dump(mode='json')).decode()
+        payload = encode_data_point(data_point)
         entry_id = await self._redis.eval(
             _APPEND_SCRIPT,
             4,
@@ -304,6 +312,16 @@ class RedisStreamsInbox:
             pipeline.zrem(_PENDING_INDEX, session_id)
             pipeline.hdel(_PENDING_NAMESPACES, session_id)
             await pipeline.execute()
+
+    async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:
+        await extend_ttl_until(
+            self._redis,
+            self._clock,
+            until,
+            self._stream(session_id),
+            self._epoch_key(session_id),
+            self._quarantine_key(session_id),
+        )
 
     async def wait_for_entry(self, session_id: SessionId) -> None:
         pubsub = self._redis.pubsub()

@@ -11,14 +11,21 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+import pytest
+from fakeredis.aioredis import FakeRedis
+
 from orcastork.adapters.memory import (
     InMemoryAuditSink,
     InMemoryDataPointStore,
     InMemoryInbox,
+    InMemoryTimerStore,
 )
+from orcastork.adapters.redis import RedisTimerStore
 from orcastork.ids import Epoch, SessionId
-from orcastork.ports import DataPointStore
+from orcastork.ports import DataPointStore, TimerStore
 
+from .doubles.clock import FakeClock
+from .doubles.conformance import TimerStoreConformance
 from .doubles.datapoints import work_email
 
 # Adapter factories under conformance. Redis/Mongo factories are appended when those
@@ -52,3 +59,15 @@ async def test_cnf_03_fresh_fixture_has_no_leaked_state() -> None:
     store = InMemoryDataPointStore()
     assert len((await store.snapshot(SID)).all()) == 0
     assert await store.revision(SID) == 0
+
+
+class TestInMemoryTimerStore(TimerStoreConformance):
+    @pytest.fixture
+    def timers(self) -> TimerStore:
+        return InMemoryTimerStore(InMemoryDataPointStore())
+
+
+class TestRedisTimerStore(TimerStoreConformance):
+    @pytest.fixture
+    def timers(self, redis_client: FakeRedis, fake_clock: FakeClock) -> TimerStore:
+        return RedisTimerStore(redis_client, clock=fake_clock)

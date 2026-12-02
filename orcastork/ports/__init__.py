@@ -22,6 +22,7 @@ from .durable_store import DurableStore, NullDurableStore
 from .inbox import Inbox
 from .rate_limiter import NullRateLimiter, RateLimiter
 from .session_lock import SessionLock
+from .timer_store import DueTimer, TimerStore
 
 __all__ = [
     'AuditSink',
@@ -32,6 +33,7 @@ __all__ = [
     'DataPointReader',
     'DataPointStore',
     'DeliveredInboxEntry',
+    'DueTimer',
     'DurableStore',
     'EffectClaim',
     'Inbox',
@@ -45,5 +47,6 @@ __all__ = [
     'QuarantinedEntry',
     'RateLimiter',
     'SessionLock',
+    'TimerStore',
     'VersionedDocument',
 ]

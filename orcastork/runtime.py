@@ -19,6 +19,7 @@ from .adapters.memory import (
     InMemoryDurableStore,
     InMemoryInbox,
     InMemorySessionLock,
+    InMemoryTimerStore,
 )
 from .archive.cipher import NamespaceCipherProvider, NullCipherProvider
 from .clock import Clock, SystemClock
@@ -32,6 +33,7 @@ from .ports import (
     NullRateLimiter,
     RateLimiter,
     SessionLock,
+    TimerStore,
 )
 from .telemetry import Telemetry
 
@@ -47,6 +49,8 @@ class OrchestratorRuntime:
     durable: DurableStore
     catalog: CapabilityCatalog
     rate_limiter: RateLimiter
+    # Fences against an epoch record of its own unless built beside the in-memory store it shares one with.
+    timers: TimerStore = field(default_factory=InMemoryTimerStore)
     # Defaults to the process-global OTel providers, which no-op until a deployment installs
     # an SDK — so a deployment that wires nothing loses nothing.
     telemetry: Telemetry = field(default_factory=Telemetry)
@@ -65,9 +69,10 @@ def build_in_memory_runtime(
 ) -> OrchestratorRuntime:
     """Build a runtime backed entirely by the in-memory adapters."""
     resolved_clock = clock or SystemClock()
+    store = InMemoryDataPointStore()
     return OrchestratorRuntime(
         clock=resolved_clock,
-        store=InMemoryDataPointStore(),
+        store=store,
         inbox=InMemoryInbox(),
         lock=InMemorySessionLock(resolved_clock),
         audit=InMemoryAuditSink(),
@@ -75,5 +80,6 @@ def build_in_memory_runtime(
         durable=InMemoryDurableStore(),
         catalog=catalog or InMemoryCapabilityCatalog(),
         rate_limiter=rate_limiter or NullRateLimiter(),
+        timers=InMemoryTimerStore(store),
         telemetry=telemetry or Telemetry(),
     )
