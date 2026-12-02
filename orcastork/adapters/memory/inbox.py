@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
 
@@ -80,6 +81,13 @@ class InMemoryInbox:
         # The wire form is str (what a real transport would carry) — decode the orjson bytes here.
         payload = orjson.dumps(data_point.model_dump(mode='json')).decode()
         return await self.append_serialized(session_id, payload, namespace_id=namespace_id)
+
+    async def append_if_exists(
+        self, session_id: SessionId, data_point: BaseDataPoint[Any], *, namespace_id: NamespaceId
+    ) -> str | None:
+        if session_id not in self._sessions:
+            return None
+        return await self.append(session_id, data_point, namespace_id=namespace_id)
 
     async def append_serialized(
         self, session_id: SessionId, payload: str, *, namespace_id: NamespaceId | None = None
@@ -184,6 +192,10 @@ class InMemoryInbox:
 
     async def drop_pending(self, session_id: SessionId) -> None:
         self._pending.pop(session_id, None)
+
+    async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:  # noqa: ARG002
+        # Nothing in memory expires.
+        return None
 
     def _drop_pending_if_drained(self, session_id: SessionId, state: _InboxState) -> None:
         if not state.messages:

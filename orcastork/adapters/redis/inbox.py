@@ -23,6 +23,7 @@ drain, or through ``drop_pending`` when it completed or expired with entries unr
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import orjson
@@ -30,6 +31,7 @@ from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from ...clock import Clock, SystemClock
 from ...datapoints import BaseDataPoint, parse_data_point
 from ...exceptions import StaleEpochError, UnknownDataPointTypeError
 from ...ids import Epoch, NamespaceId, SessionId
@@ -40,7 +42,7 @@ from ...ports.change_set import (
     PoisonInboxEntry,
     QuarantinedEntry,
 )
-from .ttl import DEFAULT_STATE_TTL_MS, slide_ttl
+from .ttl import DEFAULT_STATE_TTL_MS, extend_ttl_until, slide_ttl
 
 _GROUP = 'orchestrator'
 
@@ -55,9 +57,15 @@ _PENDING_ORDER = 'inbox_pending_order'
 # Append and index atomically, so an indexed session always has the entry that put it there. The index score is a
 # global append counter, so sessions order by when they became pending, across streams and within one millisecond.
 # KEYS = stream, index, namespaces, order counter; ARGV = payload, session_id, namespace_id ('' appends without
-# indexing).
+# indexing), '1' to append only to a stream that exists (returning nil, and indexing nothing, when it does not).
 _APPEND_SCRIPT = """
-local entry_id = redis.call('XADD', KEYS[1], '*', 'data', ARGV[1])
+local entry_id
+if ARGV[4] == '1' then
+  entry_id = redis.call('XADD', KEYS[1], 'NOMKSTREAM', '*', 'data', ARGV[1])
+  if not entry_id then return false end
+else
+  entry_id = redis.call('XADD', KEYS[1], '*', 'data', ARGV[1])
+end
 if ARGV[3] ~= '' and redis.call('ZSCORE', KEYS[2], ARGV[2]) == false then
   redis.call('ZADD', KEYS[2], redis.call('INCR', KEYS[4]), ARGV[2])
   redis.call('HSET', KEYS[3], ARGV[2], ARGV[3])
@@ -109,25 +117,32 @@ return acked
 """
 
 
+def encode_data_point(data_point: BaseDataPoint[Any]) -> str:
+    """The wire form of a DataPoint, read back by ``parse_data_point(orjson.loads(...))``."""
+    # The client decodes responses, so payloads flow as str — decode the orjson bytes here.
+    return orjson.dumps(data_point.model_dump(mode='json')).decode()
+
+
 class RedisStreamsInbox:
-    def __init__(self, redis: Redis, *, state_ttl_ms: int = DEFAULT_STATE_TTL_MS) -> None:
+    def __init__(self, redis: Redis, *, state_ttl_ms: int = DEFAULT_STATE_TTL_MS, clock: Clock | None = None) -> None:
         self._redis: Any = redis  # see RedisDataPointStore: redis-py's sync/async union typing
         self._state_ttl_ms = state_ttl_ms
+        self._clock = clock or SystemClock()
 
     @staticmethod
     def _stream(session_id: SessionId) -> str:
         return f'inbox:{session_id}'
 
     async def _ensure_group(self, session_id: SessionId) -> None:
-        """Create the session's consumer group, and its stream, unless it already exists."""
+        """Create the session's consumer group, and its stream, unless it already exists, and slide its TTL."""
         try:
             await self._redis.xgroup_create(self._stream(session_id), _GROUP, id='0', mkstream=True)
         except ResponseError as error:
             if 'BUSYGROUP' not in str(error):
                 raise
-            return
-        # Creating the group can create the stream itself; it must expire with the session from then on.
-        await slide_ttl(self._redis, self._state_ttl_ms, self._stream(session_id))
+        # Every read slides the stream too: a run that takes no input still slides the session's other keys,
+        # and a timer finds the session alive by its stream.
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, self._stream(session_id))
 
     @staticmethod
     def _wakeup_channel(session_id: SessionId) -> str:
@@ -144,8 +159,23 @@ class RedisStreamsInbox:
     async def append(
         self, session_id: SessionId, data_point: BaseDataPoint[Any], *, namespace_id: NamespaceId | None = None
     ) -> str:
-        # The client decodes responses, so payloads flow as str — decode the orjson bytes here.
-        payload = orjson.dumps(data_point.model_dump(mode='json')).decode()
+        return str(await self._append(session_id, data_point, namespace_id, only_existing=False))
+
+    async def append_if_exists(
+        self, session_id: SessionId, data_point: BaseDataPoint[Any], *, namespace_id: NamespaceId
+    ) -> str | None:
+        entry_id = await self._append(session_id, data_point, namespace_id, only_existing=True)
+        return None if entry_id is None else str(entry_id)
+
+    async def _append(
+        self,
+        session_id: SessionId,
+        data_point: BaseDataPoint[Any],
+        namespace_id: NamespaceId | None,
+        *,
+        only_existing: bool,
+    ) -> str | None:
+        payload = encode_data_point(data_point)
         entry_id = await self._redis.eval(
             _APPEND_SCRIPT,
             4,
@@ -156,10 +186,13 @@ class RedisStreamsInbox:
             payload,
             session_id,
             namespace_id or '',
+            '1' if only_existing else '0',
         )
+        if entry_id is None:
+            return None
         # Publish after the XADD: a waiter woken by this nudge must find the entry pending.
         await self._redis.publish(self._wakeup_channel(session_id), '1')
-        await slide_ttl(self._redis, self._state_ttl_ms, self._stream(session_id))
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, self._stream(session_id))
         return str(entry_id)
 
     def _to_entry(self, entry_id: str, fields: dict[str, str], delivery_count: int) -> DeliveredInboxEntry:
@@ -225,7 +258,9 @@ class RedisStreamsInbox:
         )
         if int(result) == -1:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
-        await slide_ttl(self._redis, self._state_ttl_ms, self._stream(session_id), self._epoch_key(session_id))
+        await slide_ttl(
+            self._redis, self._state_ttl_ms, session_id, self._stream(session_id), self._epoch_key(session_id)
+        )
 
     async def quarantine(self, session_id: SessionId, entry_id: str, *, reason: str, epoch: Epoch) -> None:
         # The group must exist for XPENDING/XACK: a quarantine racing ahead of any delivery
@@ -262,6 +297,7 @@ class RedisStreamsInbox:
         await slide_ttl(
             self._redis,
             self._state_ttl_ms,
+            session_id,
             self._stream(session_id),
             self._epoch_key(session_id),
             self._quarantine_key(session_id),
@@ -304,6 +340,17 @@ class RedisStreamsInbox:
             pipeline.zrem(_PENDING_INDEX, session_id)
             pipeline.hdel(_PENDING_NAMESPACES, session_id)
             await pipeline.execute()
+
+    async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:
+        await extend_ttl_until(
+            self._redis,
+            self._clock,
+            until,
+            session_id,
+            self._stream(session_id),
+            self._epoch_key(session_id),
+            self._quarantine_key(session_id),
+        )
 
     async def wait_for_entry(self, session_id: SessionId) -> None:
         pubsub = self._redis.pubsub()

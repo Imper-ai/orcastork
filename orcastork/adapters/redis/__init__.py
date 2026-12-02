@@ -12,6 +12,7 @@ from .lock import RedisSessionLock
 from .rate_limiter import RedisRateLimiter
 from .runtime import build_redis_runtime
 from .store import RedisDataPointStore
+from .timer_store import RedisTimerStore
 
 __all__ = [
     'RedisCooldownGate',
@@ -19,5 +20,6 @@ __all__ = [
     'RedisRateLimiter',
     'RedisSessionLock',
     'RedisStreamsInbox',
+    'RedisTimerStore',
     'build_redis_runtime',
 ]

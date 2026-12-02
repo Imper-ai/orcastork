@@ -43,8 +43,9 @@ from orcastork.ports import (
     PoisonInboxEntry,
     SessionLock,
 )
+from orcastork.ports.timer_store import DueTimer, TimerStore
 
-from .datapoints import T0, EmailDataPoint, TriggerDataPoint, personal_email, risk, work_email
+from .datapoints import T0, EmailDataPoint, TriggerDataPoint, chat_answer, personal_email, risk, work_email
 
 SID = SessionId('cnf-session')
 OTHER_SID = SessionId('cnf-other-session')
@@ -580,6 +581,21 @@ class InboxConformance:
         assert await inbox.find_pending(10) == ()
         assert await inbox.pending_count(SID) == 1
 
+    async def test_inbox_27_append_if_exists_never_creates_an_inbox(self, inbox: Inbox) -> None:
+        assert await inbox.append_if_exists(SID, work_email('a@e.example'), namespace_id=NAMESPACE) is None
+
+        assert await inbox.find_pending(10) == ()
+        assert await inbox.pending_count(SID) == 0
+
+    async def test_inbox_28_append_if_exists_appends_to_an_existing_inbox(self, inbox: Inbox) -> None:
+        await inbox.append(SID, work_email('a@e.example'))
+
+        entry_id = await inbox.append_if_exists(SID, work_email('b@e.example'), namespace_id=NAMESPACE)
+
+        assert entry_id is not None
+        assert await inbox.find_pending(10) == (PendingSession(SID, NAMESPACE),)
+        assert await inbox.pending_count(SID) == 2
+
 
 class CooldownGateConformance:
     """Contract for ``CooldownGate`` adapters: atomic check-and-arm, durable per-key expiry."""
@@ -1056,3 +1072,79 @@ class DataPointArchiveConformance:
         assert await archive.buffered_count(SID) == 1  # only the pre-existing entry survived
         await archive.flush(SID)
         assert len(await archive.read(SID)) == 1
+
+
+CLAIM_TTL = timedelta(seconds=30)
+ONE_MS = timedelta(milliseconds=1)
+
+
+def due_timer(due_at: datetime = T1, *, key: str = 'reminder', value: str = 'due') -> DueTimer:
+    return DueTimer(SID, NAMESPACE, key, due_at, chat_answer(value))
+
+
+class TimerStoreConformance:
+    async def test_timer_01_a_timer_is_claimed_at_its_due_time_and_not_before(self, timers: TimerStore) -> None:
+        await timers.arm(due_timer(T1), epoch=Epoch(1))
+
+        assert await timers.claim_due(T1 - ONE_MS, 10, CLAIM_TTL) == []
+        assert await timers.claim_due(T1, 10, CLAIM_TTL) == [due_timer(T1)]
+
+    async def test_timer_02_a_rearm_moves_the_due_time(self, timers: TimerStore) -> None:
+        await timers.arm(due_timer(T1), epoch=Epoch(1))
+        await timers.arm(due_timer(T2, value='moved'), epoch=Epoch(1))
+
+        assert await timers.claim_due(T2 - ONE_MS, 10, CLAIM_TTL) == []
+        assert await timers.claim_due(T2, 10, CLAIM_TTL) == [due_timer(T2, value='moved')]
+
+    async def test_timer_03_cancel_removes_the_timer(self, timers: TimerStore) -> None:
+        await timers.arm(due_timer(T1), epoch=Epoch(1))
+        await timers.cancel(SID, 'reminder', epoch=Epoch(1))
+
+        assert await timers.claim_due(T2, 10, CLAIM_TTL) == []
+
+    async def test_timer_04_a_claimed_timer_comes_back_only_after_the_claim_ttl(self, timers: TimerStore) -> None:
+        await timers.arm(due_timer(T1), epoch=Epoch(1))
+        await timers.claim_due(T1, 10, CLAIM_TTL)
+
+        assert await timers.claim_due(T1 + CLAIM_TTL - ONE_MS, 10, CLAIM_TTL) == []
+        assert await timers.claim_due(T1 + CLAIM_TTL, 10, CLAIM_TTL) == [due_timer(T1)]
+
+    async def test_timer_05_remove_keeps_a_timer_rearmed_after_its_claim(self, timers: TimerStore) -> None:
+        await timers.arm(due_timer(T1), epoch=Epoch(1))
+        [claimed] = await timers.claim_due(T1, 10, CLAIM_TTL)
+        await timers.arm(due_timer(T2, value='moved'), epoch=Epoch(1))
+
+        await timers.remove(claimed)
+
+        assert await timers.claim_due(T2 - ONE_MS, 10, CLAIM_TTL) == []
+        assert await timers.claim_due(T2, 10, CLAIM_TTL) == [due_timer(T2, value='moved')]
+
+    async def test_timer_06_remove_deletes_the_claimed_timer(self, timers: TimerStore) -> None:
+        await timers.arm(due_timer(T1), epoch=Epoch(1))
+        [claimed] = await timers.claim_due(T1, 10, CLAIM_TTL)
+
+        await timers.remove(claimed)
+
+        assert await timers.claim_due(T2 + CLAIM_TTL, 10, CLAIM_TTL) == []
+
+    async def test_timer_07_claims_oldest_due_first_up_to_the_limit(self, timers: TimerStore) -> None:
+        await timers.arm(due_timer(T2, key='later'), epoch=Epoch(1))
+        await timers.arm(due_timer(T1, key='sooner'), epoch=Epoch(1))
+
+        assert await timers.claim_due(T2, 1, CLAIM_TTL) == [due_timer(T1, key='sooner')]
+
+    async def test_timer_08_an_arm_with_a_stale_epoch_is_refused(self, timers: TimerStore) -> None:
+        await timers.arm(due_timer(T1), epoch=Epoch(2))
+
+        with pytest.raises(StaleEpochError):
+            await timers.arm(due_timer(T2, value='stale'), epoch=Epoch(1))
+        with pytest.raises(StaleEpochError):
+            await timers.cancel(SID, 'reminder', epoch=Epoch(1))
+        assert await timers.claim_due(T2, 10, CLAIM_TTL) == [due_timer(T1)]
+
+    async def test_timer_09_the_hosts_unfenced_arm_is_never_refused(self, timers: TimerStore) -> None:
+        await timers.arm(due_timer(T1), epoch=Epoch(2))
+
+        await timers.arm(due_timer(T2, value='host'), epoch=None)
+
+        assert await timers.claim_due(T2, 10, CLAIM_TTL) == [due_timer(T2, value='host')]

@@ -33,6 +33,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any
 
 from loguru import logger
@@ -43,8 +44,10 @@ from ..exceptions import LockHeldError, SchedulingGateBlockedError
 from ..flow import FlowDefinition
 from ..ids import NamespaceId, SessionId
 from ..operators.aggregator import Aggregator
+from ..operators.timers import DEFAULT_TIMER_GRACE, SessionTimers
 from ..orchestrator import Orchestrator, OrchestratorResult, SessionStatus
 from ..ports.cooldown_gate import CooldownGate
+from ..ports.timer_store import DueTimer
 from ..runtime import OrchestratorRuntime
 
 # How long deliver waits before rechecking a session whose lock was held at delivery time. Must
@@ -57,6 +60,10 @@ DEFAULT_REDELIVERY_RECHECK_SECONDS = 35.0
 # terminates as soon as no deliver races the gap. This bound only fires under an adversarial burst of
 # gap-landing delivers; it caps the manager's own work so a pathological caller cannot spin it forever.
 MAX_BACKSTOP_RESPAWNS = 8
+
+# How long a claimed timer stays hidden from other runners: longer than the slowest append plus remove, so
+# only a claimer that died lets a timer be delivered twice.
+DEFAULT_TIMER_CLAIM_TTL = timedelta(seconds=30)
 
 # ``SessionLock.current_epoch`` reports 0 for a session whose lock was never acquired, which is the one
 # signal that distinguishes "never started" from "started, then its owner died" — the two states an
@@ -106,6 +113,7 @@ class SessionOrchestrationManager:
         self._gate = scheduling_gate
         self._redelivery_recheck_seconds = redelivery_recheck_seconds
         self._recheck_tasks: set[asyncio.Task[None]] = set()  # held so fire-and-forget rechecks aren't collected
+        self._drive_tasks: set[asyncio.Task[None]] = set()  # timer drives, held so they aren't collected
         # Serializes RESUME attempts for one session WITHIN this process. Deliberately not applied to
         # reopen: a serialized reopen caller finds the session complete again once the winner finishes and
         # correctly re-opens it, so a lock there queues re-opens instead of collapsing them. Resume has no
@@ -518,6 +526,104 @@ class SessionOrchestrationManager:
             if result is not None:
                 resumed += 1
         return resumed
+
+    async def arm_timer(
+        self,
+        *,
+        session_id: SessionId,
+        namespace_id: NamespaceId,
+        key: str,
+        due_at: datetime,
+        data_point: BaseDataPoint[Any],
+        timer_grace: timedelta = DEFAULT_TIMER_GRACE,
+    ) -> None:
+        """Deliver ``data_point`` to the session at ``due_at``, from the host; arming ``key`` again moves it.
+
+        The session's state is kept until ``timer_grace`` past ``due_at``, so a parked session outlives its
+        state TTL for the timer. A runner's timer pass delivers it (``deliver_due_timers``).
+        """
+        timers = SessionTimers(
+            self._runtime, session_id=session_id, namespace_id=namespace_id, epoch=None, grace=timer_grace
+        )
+        await timers.arm(key, due_at, data_point)
+
+    async def cancel_timer(self, *, session_id: SessionId, key: str) -> None:
+        """Cancel the session's timer ``key``, if armed, from the host."""
+        await self._runtime.timers.cancel(session_id, key, epoch=None)
+
+    async def deliver_due_timers(
+        self,
+        *,
+        now: datetime,
+        limit: int,
+        flow_for: Callable[[SessionId], FlowDefinition],
+        claim_ttl: timedelta = DEFAULT_TIMER_CLAIM_TTL,
+    ) -> int:
+        """Claim up to ``limit`` due timers and deliver each one's DataPoint; returns how many it claimed.
+
+        A timer of a completed session, or of one with no state left, is dropped: delivery never recreates a
+        session. Otherwise its DataPoint is appended to the inbox, the session is driven in the background,
+        and the timer is removed. A timer whose delivery fails is logged and comes back after ``claim_ttl``.
+        """
+        timers = await self._runtime.timers.claim_due(now, limit, claim_ttl)
+        if not timers:
+            return 0
+        for timer in timers:
+            try:
+                await self._deliver_timer(timer, flow_for)
+            except Exception:
+                logger.exception(
+                    'Delivering a due timer failed; it comes back once its claim lapses',
+                    session_id=timer.session_id,
+                    timer_key=timer.key,
+                )
+        logger.info(
+            'Due timers delivered',
+            claimed=len(timers),
+            oldest_due_age_seconds=(now - min(timer.due_at for timer in timers)).total_seconds(),
+        )
+        return len(timers)
+
+    async def _deliver_timer(self, timer: DueTimer, flow_for: Callable[[SessionId], FlowDefinition]) -> None:
+        session_id = timer.session_id
+        if (
+            await self._runtime.lock.is_complete(session_id)
+            or await self._runtime.lock.current_epoch(session_id) == _NEVER_MINTED_EPOCH
+        ):
+            logger.debug('Dropped a due timer of a completed or expired session', session_id=session_id)
+            await self._runtime.timers.remove(timer)
+            return
+        flow = flow_for(session_id)
+        appended = await self._runtime.inbox.append_if_exists(
+            session_id, timer.data_point, namespace_id=timer.namespace_id
+        )
+        if appended is None:
+            logger.debug('Dropped a due timer of a session whose inbox expired', session_id=session_id)
+            await self._runtime.timers.remove(timer)
+            return
+        task = asyncio.create_task(self._drive_after_timer(timer, flow))
+        self._drive_tasks.add(task)
+        task.add_done_callback(self._drive_tasks.discard)
+        await self._runtime.timers.remove(timer)
+
+    async def close(self) -> None:
+        """Cancel the runs this manager started in the background and wait for them to unwind.
+
+        The host calls it after ``MaintenanceRunner.stop()`` and before closing the clients the runtime's
+        adapters use. A cancelled run releases its lease in the orchestrator's own ``finally``, as on any
+        cancellation, and its input stays pending for a re-drive. Safe to call again, or with nothing running.
+        """
+        tasks = self._drive_tasks | self._recheck_tasks
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _drive_after_timer(self, timer: DueTimer, flow: FlowDefinition) -> None:
+        try:
+            await self.drive(session_id=timer.session_id, namespace_id=timer.namespace_id, flow=flow)
+        except Exception:
+            # The input is durable and indexed as pending, so the sweep's re-drive picks the session up.
+            logger.exception('Driving a session after its timer fired failed', session_id=timer.session_id)
 
     async def _reopen_or_resume(
         self,

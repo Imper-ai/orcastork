@@ -35,6 +35,10 @@ class StaleEpochError(OrchestrationError):
     """A write was attempted with an epoch older than the session's current epoch."""
 
 
+class InvalidTimerError(OrchestrationError):
+    """A timer the timer store cannot hold, such as one whose session id contains its member separator."""
+
+
 class LockHeldError(OrchestrationError):
     """A session lock acquisition was attempted while a live lease is held by another holder."""
 

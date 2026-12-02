@@ -34,6 +34,16 @@ no migration path.
 - **Breaking: an inbox entry of a DataPoint type this process does not know is delivered as poison** and
   quarantined, instead of raising out of every pass of the session.
 - The completion tail's per-step log is DEBUG, no longer INFO.
+- **Breaking: the `Inbox` port requires `append_if_exists`**, an append that writes nothing when the
+  session's inbox does not exist (timer delivery uses it so an expired session is never recreated). A
+  third-party `Inbox` adapter implements it: `XADD ... NOMKSTREAM` on Redis.
+- **Breaking: `OperatorContext` takes a `timers` field** (the session's bound `SessionTimers`). Code that
+  builds a context itself, such as a unit test, passes one.
+- **Redis TTL refreshes never shorten a key's expiry, and honour a per-session floor** (`keep:{session}`),
+  which arming a timer raises past its due time. Keys the session creates or resets after the arm
+  outlive the timer too. They use `PEXPIRE ... NX` and `GT`, which need Redis 7.0 or later. The Redis
+  store, inbox and lock take the runtime's `clock`, to turn a timer's due time into a TTL. A timer that
+  fires after `session_deadline` wakes a session with no budget left, so size the deadline to the timers.
 
 ### Added
 
@@ -50,10 +60,27 @@ no migration path.
 - **`append_input` and `drive`**, the two halves of `deliver`, so an ingress can answer once its
   input is durable and drive the session in the background.
 - **`MaintenanceRunner`** (`orcastork.manager`), the host's periodic backstop. Every pod starts it with
-  its manager and calls `stop()` before closing its clients. Its sweep pass, about once a minute, runs
-  `redrive_stalled`, then an optional `SweepHook` the host passes, under a timeout. A pass takes a
+  its manager and, on shutdown, awaits `stop()`, then `manager.close()`, then closes its clients. Its
+  sweep pass, about once a minute, runs `redrive_stalled`, then an optional `SweepHook` the host passes, under a timeout. A pass takes a
   cluster-wide token first (`SessionLock.try_take_pass`), so it runs on one pod per interval. Waits are
   jittered, the first pass starts at a random offset, and a failed pass backs off before the next.
+- **Durable timers.** A timer delivers a DataPoint to a session's inbox at a due time, keyed by
+  `(session_id, key)` so arming it again moves it, and resumes the session if it is parked. Arm one
+  from the host (`SessionOrchestrationManager.arm_timer`, `cancel_timer`) or from an operator
+  (`OperatorContext.arm_timer`, `cancel_timer`, fenced by the run's epoch). Arming keeps the session's
+  state, inbox and epoch counter until `timer_grace` (1 hour) past the due time, so a timer may fire
+  after the state TTL. `MaintenanceRunner` runs a timer pass each `timer_interval` (1 s) in a loop of
+  its own, through `deliver_due_timers`: no pass token, since each claim hides its timers from other
+  pods for `timer_claim_ttl` (30 s); a full `timer_batch_size` batch runs the next pass at once. A
+  timer of a completed session, or one with no state left, is dropped, never recreating it. New:
+  the `TimerStore` port and `DueTimer` (`orcastork.ports`), `InMemoryTimerStore`, `RedisTimerStore`
+  (wired by both runtime builders), `OrchestratorRuntime.timers`, `extend_ttl` on the `DataPointStore`,
+  `Inbox` and `SessionLock` ports, `Inbox.append_if_exists` (an append that never recreates an expired
+  inbox, used for timer delivery), `SessionTimers` and `InvalidTimerError`.
+- **`SessionOrchestrationManager.close`**, which cancels the runs the manager started in the background
+  (timer drives and deferred rechecks) and waits for them to unwind, each releasing its lease. The host
+  awaits it after `MaintenanceRunner.stop()` and before closing its clients, so no run is left on a
+  closed client.
 
 ### Fixed
 

@@ -8,7 +8,7 @@ TTL expiry is deterministic in tests.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from ...clock import Clock
 from ...exceptions import LockHeldError, StaleEpochError
@@ -79,6 +79,10 @@ class InMemorySessionLock:
 
     async def is_complete(self, session_id: SessionId) -> bool:
         return self._state(session_id).complete
+
+    async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:  # noqa: ARG002
+        # Nothing in memory expires.
+        return None
 
     async def clear_complete(self, session_id: SessionId) -> None:
         self._state(session_id).complete = False

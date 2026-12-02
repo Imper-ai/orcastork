@@ -1,8 +1,11 @@
 """``MaintenanceRunner`` — the host's periodic backstop passes, run on every pod.
 
 The sweep pass re-drives stalled sessions, then calls the host's hook. Every pod runs the loop, but the
-pass takes a cluster-wide token first, so each pass runs on one pod per interval. The host starts the
-runner with its manager and calls ``stop`` before closing the clients the runtime's adapters use.
+pass takes a cluster-wide token first, so each pass runs on one pod per interval. The timer pass delivers
+due timers in a loop of its own, so a slow sweep never holds a timer back. It takes no token: each pod
+claims a share of the due timers. The host starts the runner with its manager. On shutdown it awaits
+``runner.stop()``, then ``manager.close()`` to cancel the runs the timer pass started, and only then closes
+the clients the runtime's adapters use.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from loguru import logger
 from ..clock import Clock
 from ..flow import FlowDefinition
 from ..ids import SessionId
-from .manager import SessionOrchestrationManager
+from .manager import DEFAULT_TIMER_CLAIM_TTL, SessionOrchestrationManager
 
 SweepHook = Callable[[datetime], Awaitable[None]]
 
@@ -38,6 +41,9 @@ class MaintenanceRunner:
         sweep_hook: SweepHook | None = None,
         sweep_hook_timeout: timedelta = timedelta(seconds=30),
         failure_backoff: timedelta = timedelta(seconds=5),
+        timer_interval: timedelta = timedelta(seconds=1),
+        timer_batch_size: int = 100,
+        timer_claim_ttl: timedelta = DEFAULT_TIMER_CLAIM_TTL,
         rng: random.Random | None = None,
     ) -> None:
         self._manager = manager
@@ -48,24 +54,44 @@ class MaintenanceRunner:
         self._sweep_hook = sweep_hook
         self._sweep_hook_timeout = sweep_hook_timeout
         self._failure_backoff = failure_backoff
+        self._timer_interval = timer_interval
+        self._timer_batch_size = timer_batch_size
+        self._timer_claim_ttl = timer_claim_ttl
         self._rng = rng or random.Random()
-        self._sweep_task: asyncio.Task[None] | None = None
+        self._tasks: list[asyncio.Task[None]] = []
 
     def start(self) -> None:
-        """Run the sweep loop as a background task of the running event loop."""
-        self._sweep_task = asyncio.create_task(self._run_sweep_loop())
+        """Run the sweep loop and the timer loop as background tasks of the running event loop."""
+        self._tasks = [asyncio.create_task(self._run_sweep_loop()), asyncio.create_task(self._run_timer_loop())]
 
     async def stop(self) -> None:
-        """Cancel the loop and wait for it to unwind, interrupting a pass in progress."""
-        if self._sweep_task is None:
-            return
-        self._sweep_task.cancel()
-        await asyncio.gather(self._sweep_task, return_exceptions=True)
-        self._sweep_task = None
+        """Cancel both loops and wait for them to unwind, interrupting a pass in progress."""
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks = []
 
     async def run_sweep_pass(self, now: datetime) -> None:
         """Run one sweep pass, unless another pod holds this interval's token."""
         await self._sweep(now)
+
+    async def run_timer_pass(self, now: datetime) -> int:
+        """Deliver up to one batch of the timers due at ``now``; returns how many it claimed."""
+        return await self._manager.deliver_due_timers(
+            now=now, limit=self._timer_batch_size, flow_for=self._flow_for, claim_ttl=self._timer_claim_ttl
+        )
+
+    async def _run_timer_loop(self) -> None:
+        while True:
+            try:
+                claimed = await self.run_timer_pass(self._clock.now())
+            except Exception:
+                logger.exception('The timer pass failed')
+                await self._clock.sleep((self._timer_interval + self._failure_backoff).total_seconds())
+                continue
+            # A full batch may have left due timers behind it, so the next pass runs at once.
+            if not claimed or claimed < self._timer_batch_size:
+                await self._clock.sleep(self._timer_interval.total_seconds())
 
     async def _run_sweep_loop(self) -> None:
         interval = self._sweep_interval.total_seconds()

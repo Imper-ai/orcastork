@@ -172,3 +172,7 @@ class DataPointStore(DataPointReader, Protocol):
         same changed flow stay quiet.
         """
         ...
+
+    async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:
+        """Keep the session's keys until at least ``until``; a key that already lives longer keeps its expiry."""
+        ...

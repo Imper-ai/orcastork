@@ -23,6 +23,7 @@ scanning every session.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Protocol
 
 from ..datapoints import BaseDataPoint
@@ -38,6 +39,15 @@ class Inbox(Protocol):
 
         With ``namespace_id``, the session also enters the pending-input index, in the same atomic step,
         ordered by its oldest entry still unacked.
+        """
+        ...
+
+    async def append_if_exists(
+        self, session_id: SessionId, data_point: BaseDataPoint[Any], *, namespace_id: NamespaceId
+    ) -> str | None:
+        """Like ``append``, but only to an inbox that exists; ``None``, with nothing written, when it does not.
+
+        A delivery that must never recreate an expired session appends through this.
         """
         ...
 
@@ -85,6 +95,10 @@ class Inbox(Protocol):
 
     async def drop_pending(self, session_id: SessionId) -> None:
         """Remove the session from the pending-input index, whatever its inbox still holds."""
+        ...
+
+    async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:
+        """Keep the session's inbox keys until at least ``until``, never shortening a longer expiry."""
         ...
 
     async def wait_for_entry(self, session_id: SessionId) -> None:

@@ -69,6 +69,9 @@ runtime = build_redis_runtime(redis, state_ttl_ms=172_800_000)
 | `inbox:{session}` | Mid-session input (a Stream with a consumer group); an entry is deleted once applied or quarantined |
 | `inbox-wakeup:{session}` | Pub/sub channel that wakes a session waiting on its inbox |
 | `inbox_epoch:{session}`, `quarantine:{session}` | Inbox fencing epoch and poison quarantine |
+| `timers:{session}` | The session's armed timers: key to `<due ms>\|<timer JSON>` |
+| `timers_due` | Every armed timer (`session\|key`), scored by when it is next claimable; never expires |
+| `keep:{session}` | The session's TTL floor: raised past an armed timer's due time, never below a refresh |
 | `cooldown:{key}` | The manager's scheduling gate |
 | `ratelimit:{key}` | Token-bucket state for capability pacing |
 
@@ -77,6 +80,16 @@ Every per-session key carries a long sliding TTL, refreshed on each write
 one is reclaimed without a reaper job. Raise it if a session can legitimately sit parked for
 longer than a day; the only constraint is that it must stay far larger than the second-scale
 fencing and recovery windows.
+
+**Redis 7.0 or later.** TTL refreshes use `PEXPIRE ... NX` and `GT`, so a refresh never shortens an
+expiry. Arming a timer raises the session's TTL floor (`keep:{session}`) to `timer_grace` (1 hour) past
+its due time, and every refresh keeps each of the session's keys at least that long. That includes keys
+the session creates after the arm, and keys a newer epoch resets. A timer may therefore fire long after
+the state TTL.
+
+**Size `session_deadline` to your timers.** The deadline is persisted at the session's first gather. A
+timer that fires after it resumes a session with no budget left, and the run then has no time to process
+the timer's DataPoint. A flow that arms timers sets `session_deadline` past the latest timer it arms.
 
 Redis persistence is a real choice here, not a detail: with AOF disabled, a Redis restart
 loses the blackboard, and sessions resume from whatever the durable stores hold.
@@ -174,6 +187,9 @@ What each process must do:
   someone asks; the manager does not poll on its own. `redrive_stalled` resumes the ones holding
   input no orchestrator processed, read from the inbox's pending-input index, so a schedule of a
   minute costs nothing while nothing is stuck.
+- **Shut down in order: `await runner.stop()`, then `await manager.close()`, then close Redis.**
+  `close` cancels the runs a timer pass started in the background, so none of them is still
+  running on a closed client; each releases its lease as it unwinds.
 
 ## Telemetry exporters
 

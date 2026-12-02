@@ -9,14 +9,15 @@ fakeredis time control in tests).
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from redis.asyncio import Redis
 
+from ...clock import Clock, SystemClock
 from ...exceptions import LockHeldError, StaleEpochError
 from ...ids import Epoch, SessionId
-from .ttl import DEFAULT_STATE_TTL_MS, slide_ttl
+from .ttl import DEFAULT_STATE_TTL_MS, extend_ttl_until, slide_ttl
 
 DEFAULT_TTL_MS = 30_000
 
@@ -42,13 +43,19 @@ _COMPLETE = (
 
 class RedisSessionLock:
     def __init__(
-        self, redis: Redis, *, ttl_ms: int = DEFAULT_TTL_MS, state_ttl_ms: int = DEFAULT_STATE_TTL_MS
+        self,
+        redis: Redis,
+        *,
+        ttl_ms: int = DEFAULT_TTL_MS,
+        state_ttl_ms: int = DEFAULT_STATE_TTL_MS,
+        clock: Clock | None = None,
     ) -> None:
         self._redis: Any = redis  # see RedisDataPointStore: redis-py's sync/async union typing
         self._ttl_ms = ttl_ms
         # The lease (`lock` key) lives for ttl_ms; the mint/complete counters outlive it by state_ttl_ms
         # so fencing stays monotonic and completion stays readable well beyond any recovery window.
         self._state_ttl_ms = state_ttl_ms
+        self._clock = clock or SystemClock()
 
     @staticmethod
     def _lock_key(session_id: SessionId) -> str:
@@ -74,7 +81,7 @@ class RedisSessionLock:
         )
         if epoch == 0:
             raise LockHeldError(f'session {session_id} is already locked')
-        await slide_ttl(self._redis, self._state_ttl_ms, self._mint_key(session_id))
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, self._mint_key(session_id))
         return Epoch(epoch)
 
     async def renew(self, session_id: SessionId, *, epoch: Epoch) -> None:
@@ -97,10 +104,17 @@ class RedisSessionLock:
         )
         if not marked:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
-        await slide_ttl(self._redis, self._state_ttl_ms, self._mint_key(session_id), self._complete_key(session_id))
+        await slide_ttl(
+            self._redis, self._state_ttl_ms, session_id, self._mint_key(session_id), self._complete_key(session_id)
+        )
 
     async def is_complete(self, session_id: SessionId) -> bool:
         return bool(await self._redis.exists(self._complete_key(session_id)))
+
+    async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:
+        await extend_ttl_until(
+            self._redis, self._clock, until, session_id, self._mint_key(session_id), self._complete_key(session_id)
+        )
 
     async def clear_complete(self, session_id: SessionId) -> None:
         await self._redis.delete(self._complete_key(session_id))

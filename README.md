@@ -1181,10 +1181,12 @@ families:
 - **redis** — `redis.asyncio` directly: Lua-CAS store (incl. `apply_resolved` and the effect
   keyspace), Streams inbox (consumer group + `XAUTOCLAIM`, poison-tolerant, durable
   quarantine, trimmed as it is applied), `SET NX PX` lease + monotonic `INCR` epoch, cooldown
-  gate, atomic Lua token-bucket rate limiter. `build_redis_runtime` wires the store, inbox and
-  lock with one client and one state TTL (no-op audit, archive and durable store unless you pass
-  your own). A DataPoint of a type the process does not know is skipped with a warning on every
-  read, so a deploy that adds a type can roll back.
+  gate, atomic Lua token-bucket rate limiter, durable timers. `build_redis_runtime` wires the store,
+  inbox, lock and timer store with one client and one state TTL (no-op audit, archive and durable
+  store unless you pass your own). A DataPoint of a type the process does not know is skipped with a
+  warning on every read, so a deploy that adds a type can roll back. Needs Redis 7.0 or later
+  (`PEXPIRE ... NX`/`GT`). A timer that fires after the flow's `session_deadline` wakes a session with
+  no budget left, so a flow that arms timers sets `session_deadline` past the latest one.
 - **mongo** — `pymongo` async directly: OCC version-guarded durable store, append-only audit sink
   (`append_many` allocates a contiguous sequence range under a **single meta CAS**, fencing
   the whole batch at once, then writes it straight to `orcastork-audit-log`), keyed-upsert

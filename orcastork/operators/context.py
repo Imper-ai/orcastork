@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from ..aggregation.helpers import AggregationHelpers
@@ -18,6 +19,7 @@ from ..datapoints import BaseDataPoint, DataPointView
 from ..exceptions import CapabilityUnavailableError
 from ..ids import CapabilityId, Epoch, SessionId
 from .effects import EffectGuard, EffectRecovery
+from .timers import SessionTimers
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,7 @@ class OperatorContext:
     capabilities: CapabilityView
     delta: InvocationDelta
     effects: EffectGuard  # claim/commit/revert gate for non-idempotent side effects (see operators/effects.py)
+    timers: SessionTimers  # the session's durable timers, fenced by this run's epoch
     aggregation: AggregationHelpers | None = None  # set only for aggregators (durable-write API)
     is_final: bool = False  # True only during the authoritative finalize pass; False for interim runs
 
@@ -105,3 +108,14 @@ class OperatorContext:
         the claim durably, a failing exit reverts it so a retry re-runs the effect.
         """
         return self.effects.once(effect_key, on_unknown=on_unknown)
+
+    async def arm_timer(self, key: str, due_at: datetime, data_point: BaseDataPoint[Any]) -> None:
+        """Deliver ``data_point`` to this session's inbox at ``due_at``, even while it is parked.
+
+        Arming ``key`` again moves the timer. Refused with ``StaleEpochError`` once this run is fenced.
+        """
+        await self.timers.arm(key, due_at, data_point)
+
+    async def cancel_timer(self, key: str) -> None:
+        """Cancel the timer ``key``, if armed; fenced like ``arm_timer``."""
+        await self.timers.cancel(key)
