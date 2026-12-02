@@ -229,7 +229,7 @@ async def test_acc_04_kill_mid_gathering_and_resume_yields_identical_output() ->
     # Crash mid-gathering: a predecessor held epoch 1 and wrote the seed, then died (lock expires).
     crash_clock = FakeClock()
     crashed = build_in_memory_runtime(crash_clock)
-    predecessor_epoch = await crashed.lock.acquire(SID)
+    predecessor_epoch = await crashed.lock.acquire(SID, namespace_id=NAMESPACE)
     await crashed.store.write(SID, [work_email()], epoch=predecessor_epoch)
     crash_clock.advance(31.0)
     manager = SessionOrchestrationManager(crashed)

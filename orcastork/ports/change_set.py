@@ -72,6 +72,15 @@ class PendingSession:
 
 
 @dataclass(frozen=True)
+class RunningSession:
+    """A session indexed as running whose lease expired, and how many times the sweep has resumed it."""
+
+    session_id: SessionId
+    namespace_id: NamespaceId
+    resume_count: int
+
+
+@dataclass(frozen=True)
 class VersionedDocument:
     """A durable document plus its optimistic-concurrency version and live-status metadata."""
 

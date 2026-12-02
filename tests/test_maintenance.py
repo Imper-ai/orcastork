@@ -42,7 +42,7 @@ async def test_the_sweep_pass_redrives_stalled_sessions_then_calls_the_hook(fake
     runtime = build_in_memory_runtime(fake_clock)
     manager = SessionOrchestrationManager(runtime)
     # The owner died holding unread input, and the delivering pod's recheck died with it.
-    epoch = await runtime.lock.acquire(SID)
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     await runtime.store.write(SID, [work_email()], epoch=epoch)
     fake_clock.advance(PAST_LOCK_TTL)
     trigger = TriggerDataPoint(value='late', retrieved_by='op', first_retrieved=T0, last_retrieved=T0)

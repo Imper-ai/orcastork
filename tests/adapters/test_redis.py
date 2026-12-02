@@ -9,7 +9,7 @@ production wrapper and is deferred.
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -79,6 +79,10 @@ class TestRedisSessionLock(LockConformance):
     def advance_time(self, redis_server: TimeControlledServer) -> Callable[[float], None]:
         return redis_server.advance
 
+    @pytest.fixture
+    def now(self, redis_server: TimeControlledServer) -> Callable[[], datetime]:
+        return redis_server.now
+
 
 async def test_rz_02_lua_cas_rejects_stale_epoch_without_partial_write(redis_client: FakeRedis) -> None:
     store = RedisDataPointStore(redis_client)
@@ -101,9 +105,9 @@ async def test_rz_04_epoch_incr_is_atomic_and_monotonic(
     redis_client: FakeRedis, redis_server: TimeControlledServer
 ) -> None:
     lock = RedisSessionLock(redis_client)
-    first = await lock.acquire(RZ)
+    first = await lock.acquire(RZ, namespace_id=RZ_NAMESPACE)
     redis_server.advance(31.0)  # lease expires
-    second = await lock.acquire(RZ)
+    second = await lock.acquire(RZ, namespace_id=RZ_NAMESPACE)
     assert int(first) == 1 and int(second) == 2
 
 
@@ -456,6 +460,10 @@ class TestBuiltRedisSessionLock(LockConformance):
     @pytest.fixture
     def advance_time(self, redis_server: TimeControlledServer) -> Callable[[float], None]:
         return redis_server.advance
+
+    @pytest.fixture
+    def now(self, redis_server: TimeControlledServer) -> Callable[[], datetime]:
+        return redis_server.now
 
 
 async def test_rz_28_an_applied_inbox_is_trimmed_and_expires(redis_client: FakeRedis) -> None:

@@ -42,7 +42,7 @@ def _flow(*operators: type[Operator], **kwargs: Any) -> FlowDefinition:
 
 async def _crash_after_seed(runtime: OrchestratorRuntime, clock: FakeClock) -> Epoch:
     """A predecessor held an epoch and wrote the seed, then died; its lock then expires."""
-    epoch = await runtime.lock.acquire(SID)
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     await runtime.store.write(SID, [work_email()], epoch=epoch)
     clock.advance(31.0)  # ownership lock TTL expires
     return epoch
@@ -63,7 +63,7 @@ async def test_recov_01_operator_failure_is_isolated(fake_clock: FakeClock) -> N
 async def test_recov_02_resume_redelivers_inbox_entries(fake_clock: FakeClock) -> None:
     runtime = build_in_memory_runtime(fake_clock)
     manager = SessionOrchestrationManager(runtime)
-    epoch = await runtime.lock.acquire(SID)
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     await runtime.store.write(SID, [work_email()], epoch=epoch)
     await runtime.inbox.append(SID, chat_answer('pending'))  # arrived but never processed
     fake_clock.advance(31.0)
@@ -175,7 +175,7 @@ def test_recov_08_tolerant_reader_ignores_unknown_fields() -> None:
 async def test_recov_09_resume_reclaims_claimed_but_unapplied_inbox_entry(fake_clock: FakeClock) -> None:
     runtime = build_in_memory_runtime(fake_clock)
     manager = SessionOrchestrationManager(runtime)
-    epoch = await runtime.lock.acquire(SID)
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     await runtime.store.write(SID, [work_email()], epoch=epoch)
     await runtime.inbox.append(SID, chat_answer('in-flight'))
     await runtime.inbox.consume(SID)  # predecessor CLAIMED it, then died before applying/acking
@@ -191,7 +191,7 @@ async def test_recov_09_resume_reclaims_claimed_but_unapplied_inbox_entry(fake_c
 async def test_recov_10_poison_inbox_entry_is_quarantined_on_resume_not_a_crash_loop(fake_clock: FakeClock) -> None:
     runtime = build_in_memory_runtime(fake_clock)
     manager = SessionOrchestrationManager(runtime)
-    epoch = await runtime.lock.acquire(SID)
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     await runtime.store.write(SID, [work_email()], epoch=epoch)
     inbox = runtime.inbox
     assert isinstance(inbox, InMemoryInbox)

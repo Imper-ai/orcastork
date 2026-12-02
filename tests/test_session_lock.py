@@ -6,6 +6,7 @@ Time-dependent contracts advance the injected ``FakeClock`` through ``advance_ti
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 
 import pytest
 
@@ -28,3 +29,7 @@ class TestInMemorySessionLock(LockConformance):
     @pytest.fixture
     def advance_time(self, clock: FakeClock) -> Callable[[float], None]:
         return clock.advance
+
+    @pytest.fixture
+    def now(self, clock: FakeClock) -> Callable[[], datetime]:
+        return clock.now

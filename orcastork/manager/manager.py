@@ -46,6 +46,7 @@ from ..ids import NamespaceId, SessionId
 from ..operators.aggregator import Aggregator
 from ..operators.timers import DEFAULT_TIMER_GRACE, SessionTimers
 from ..orchestrator import Orchestrator, OrchestratorResult, SessionStatus
+from ..orchestrator.orchestrator import DEFAULT_LEASE_RENEW_INTERVAL
 from ..ports.cooldown_gate import CooldownGate
 from ..ports.timer_store import DueTimer
 from ..runtime import OrchestratorRuntime
@@ -64,6 +65,13 @@ MAX_BACKSTOP_RESPAWNS = 8
 # How long a claimed timer stays hidden from other runners: longer than the slowest append plus remove, so
 # only a claimer that died lets a timer be delivered twice.
 DEFAULT_TIMER_CLAIM_TTL = timedelta(seconds=30)
+
+# How long past its lease expiry a running session must be before the sweep resumes it: a renewal in flight, or a
+# pod clock slightly behind the lock's, never reads a live run as orphaned.
+DEFAULT_ORPHAN_GRACE = timedelta(seconds=DEFAULT_LEASE_RENEW_INTERVAL)
+
+# A session whose resumes keep losing their pod would otherwise be resumed forever, taking a pod down each time.
+DEFAULT_MAX_RESUMES = 3
 
 # ``SessionLock.current_epoch`` reports 0 for a session whose lock was never acquired, which is the one
 # signal that distinguishes "never started" from "started, then its owner died" — the two states an
@@ -522,6 +530,54 @@ class SessionOrchestrationManager:
                 )
             except Exception:
                 logger.exception('Re-driving a session with unprocessed input failed', session_id=session_id)
+                continue
+            if result is not None:
+                resumed += 1
+        return resumed
+
+    async def resume_orphans(
+        self,
+        *,
+        now: datetime,
+        limit: int,
+        flow_for: Callable[[SessionId], FlowDefinition],
+        grace: timedelta = DEFAULT_ORPHAN_GRACE,
+        max_resumes: int = DEFAULT_MAX_RESUMES,
+    ) -> int:
+        """Resume the sessions whose pod died mid-run: the sweep's backstop for a run no input will wake.
+
+        Reads up to ``limit`` sessions from the lock's running index whose lease expired ``grace`` before
+        ``now``, oldest first. A completed session, or one with no state left, leaves the index; a held one is
+        left to its owner. A session already resumed ``max_resumes`` times is marked complete without a run,
+        which unindexes it, and logged at ERROR: the host sees it complete without having ended its path. Any
+        other is counted and resumed; parking or completing resets its count. Returns how many it resumed. A
+        failure is logged and the next session is tried.
+        """
+        lock = self._runtime.lock
+        resumed = 0
+        for orphan in await lock.find_expired_running(now - grace, limit):
+            session_id = orphan.session_id
+            try:
+                if await lock.is_complete(session_id) or await lock.current_epoch(session_id) == _NEVER_MINTED_EPOCH:
+                    await lock.drop_running(session_id)
+                    continue
+                if await lock.is_held(session_id):
+                    continue
+                if orphan.resume_count >= max_resumes:
+                    await lock.mark_complete(session_id, epoch=await lock.current_epoch(session_id))
+                    logger.error(
+                        'Session lost its pod on every resume; marked complete without resuming it again',
+                        session_id=session_id,
+                        namespace_id=orphan.namespace_id,
+                        resume_count=orphan.resume_count,
+                    )
+                    continue
+                await lock.record_resume(session_id)
+                result = await self.resume(
+                    session_id=session_id, namespace_id=orphan.namespace_id, flow=flow_for(session_id)
+                )
+            except Exception:
+                logger.exception('Resuming a session whose pod died mid-run failed', session_id=session_id)
                 continue
             if result is not None:
                 resumed += 1

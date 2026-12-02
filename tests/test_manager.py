@@ -66,7 +66,7 @@ def _scorer() -> type[Operator]:
 
 async def _simulate_crashed_predecessor(runtime: OrchestratorRuntime, clock: FakeClock) -> Epoch:
     """A predecessor held epoch 1 and wrote the seed, then died; its lock then expires."""
-    epoch = await runtime.lock.acquire(SID)
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     await runtime.store.write(SID, [work_email()], epoch=epoch)
     clock.advance(PAST_TTL)
     return epoch
@@ -274,7 +274,11 @@ async def test_mgr_09_catalog_revocation_visible_to_next_grant(fake_clock: FakeC
 
 async def test_mgr_10_concurrent_grants_have_exactly_one_winner(fake_clock: FakeClock) -> None:
     runtime = build_in_memory_runtime(fake_clock)
-    outcomes = await asyncio.gather(runtime.lock.acquire(SID), runtime.lock.acquire(SID), return_exceptions=True)
+    outcomes = await asyncio.gather(
+        runtime.lock.acquire(SID, namespace_id=NAMESPACE),
+        runtime.lock.acquire(SID, namespace_id=NAMESPACE),
+        return_exceptions=True,
+    )
     epochs = [outcome for outcome in outcomes if isinstance(outcome, int)]
     conflicts = [outcome for outcome in outcomes if isinstance(outcome, LockHeldError)]
     assert len(epochs) == 1 and len(conflicts) == 1  # atomic mint → exactly one successor wins
@@ -334,7 +338,8 @@ async def test_mgr_14_deliver_to_held_session_appends_then_rechecks_after_the_le
         'answer_handler', depends_on={ChatAnswerDataPoint}, produces={RiskDataPoint}, emits=[risk(0.9)]
     )
     manager = SessionOrchestrationManager(runtime)
-    await runtime.lock.acquire(SID)  # a live orchestrator owns the session — and then silently dies
+    # A live orchestrator owns the session — and then silently dies.
+    await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
 
     result = await manager.deliver(
         session_id=SID,
@@ -388,7 +393,7 @@ async def test_mgr_30_resume_and_deliver_bypass_the_start_cooldown(fake_clock: F
     # An orphaned session under the SAME namespace: a predecessor wrote the seed then died; its lock lapses
     # (31s) but the 100s cooldown is still active.
     orphan = SessionId('orphan-under-cooldown')
-    orphan_epoch = await runtime.lock.acquire(orphan)
+    orphan_epoch = await runtime.lock.acquire(orphan, namespace_id=NAMESPACE)
     await runtime.store.write(orphan, [work_email()], epoch=orphan_epoch)
     fake_clock.advance(PAST_TTL)  # lock TTL expires; still 31s ≪ 100s cooldown
 
@@ -448,7 +453,7 @@ async def test_mgr_16_resume_losing_the_acquire_race_stands_down_without_raising
 
     lock = _StaleIsHeldLock(fake_clock)
     runtime = replace(build_in_memory_runtime(fake_clock), lock=lock)
-    await lock.acquire(SID)  # a concurrent resumer actually holds the lease
+    await lock.acquire(SID, namespace_id=NAMESPACE)  # a concurrent resumer actually holds the lease
 
     result = await SessionOrchestrationManager(runtime).resume(
         session_id=SID, namespace_id=NAMESPACE, flow=_flow(_scorer())
@@ -968,7 +973,7 @@ async def test_mgr_37_held_complete_deliver_defers_to_the_holder_no_reopen_reche
     assert await runtime.lock.is_complete(SID)
 
     # Simulate the completing orchestrator still holding its lease during the post-completion flush window.
-    await runtime.lock.acquire(SID)
+    await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     assert await runtime.lock.is_held(SID)
 
     # Late deliver with the re-open intent onto the held+complete session: reopen() stands down on the held
@@ -1085,7 +1090,7 @@ async def test_mgr_a_straggler_delivered_to_a_held_session_that_then_completes_i
     runtime = build_in_memory_runtime(fake_clock)
     manager = SessionOrchestrationManager(runtime)
     flow = _flow(_scorer())
-    epoch = await runtime.lock.acquire(SID)  # a live owner is mid-run
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)  # a live owner is mid-run
 
     result = await manager.deliver(
         session_id=SID,
@@ -1144,7 +1149,7 @@ async def test_mgr_40_redrive_leaves_a_held_session_to_its_owner(fake_clock: Fak
     manager = SessionOrchestrationManager(runtime)
     await _simulate_crashed_predecessor(runtime, fake_clock)
     await manager.append_input(session_id=SID, namespace_id=NAMESPACE, data_point=_trigger())
-    await runtime.lock.acquire(SID)
+    await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     flow = _flow(_scorer())
 
     resumed = await manager.redrive_stalled(limit=10, flow_for=lambda _session_id: flow)

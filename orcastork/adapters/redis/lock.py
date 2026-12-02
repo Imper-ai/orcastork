@@ -5,40 +5,109 @@ holder cannot release or extend a successor's lease. The epoch counter (``mint:{
 only ever increases and advances only when a lease is actually granted, so a non-zero epoch means
 the session was started at some point; lease expiry is Redis's own TTL (deterministic under
 fakeredis time control in tests).
+
+The lease scripts keep the running index: ``running_sessions``, a sorted set scored by the lease's expiry
+in Unix milliseconds on the server's clock, the clock the ``PX`` lease itself expires on, and
+``running_session``, which maps each session to ``<epoch>|<resume count>|<namespace>``. Acquire enters the
+session, keeping its resume count; renew moves its score; release and the completion mark remove it, only
+when the stored epoch is theirs. Neither key expires: an entry leaves on park or completion, or through
+``drop_running`` once its session completed or its state expired.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from redis.asyncio import Redis
 
 from ...clock import Clock, SystemClock
 from ...exceptions import LockHeldError, StaleEpochError
-from ...ids import Epoch, SessionId
+from ...ids import Epoch, NamespaceId, SessionId
+from ...ports.change_set import RunningSession
 from .ttl import DEFAULT_STATE_TTL_MS, extend_ttl_until, slide_ttl
 
 DEFAULT_TTL_MS = 30_000
 
-# KEYS[1]=lock key, KEYS[2]=mint key, ARGV[1]=lease TTL ms. Minting and taking the lease must be one
-# atomic step, not INCR-then-SET: between those two calls the mint reads as advanced while no lease is
-# held, which is indistinguishable from a started session whose owner died — and a caller that treats a
-# minted epoch as "already started" (the manager's resume guard) would act on a session mid-acquire.
-# Returns the minted epoch, or 0 when a live lease already holds the lock.
+_RUNNING_INDEX = 'running_sessions'
+_RUNNING_ENTRIES = 'running_session'
+
+# The lease's expiry in Unix ms on the server's clock. Expects ARGV[1] = lease TTL ms.
+_LEASE_EXPIRY = """
+local function lease_expiry()
+  local now = redis.call('TIME')
+  return now[1] * 1000 + math.floor(now[2] / 1000) + tonumber(ARGV[1])
+end
+"""
+
+# Removes the session's index entry iff its stored epoch is ``epoch``, so a superseded run never unindexes.
+_UNINDEX = """
+local function unindex(index, entries, session_id, epoch)
+  local stored = redis.call('HGET', entries, session_id)
+  if stored and string.match(stored, '^(%d+)|') == epoch then
+    redis.call('ZREM', index, session_id)
+    redis.call('HDEL', entries, session_id)
+  end
+end
+"""
+
+# KEYS = lock, mint, index, entries; ARGV = lease TTL ms, session_id, namespace_id. Minting and taking the lease
+# must be one atomic step, not INCR-then-SET: between those two calls the mint reads as advanced while no lease is
+# held, which is indistinguishable from a started session whose owner died — and a caller that treats a minted
+# epoch as "already started" (the manager's resume guard) would act on a session mid-acquire. Indexing in the same
+# step means a held lease is never missing from the index. Returns the minted epoch, or 0 when a live lease
+# already holds the lock.
 _ACQUIRE = (
-    "if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end\n"
-    "local epoch = redis.call('INCR', KEYS[2])\n"
-    "redis.call('SET', KEYS[1], epoch, 'PX', ARGV[1])\nreturn epoch"
+    _LEASE_EXPIRY
+    + """
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+local epoch = redis.call('INCR', KEYS[2])
+redis.call('SET', KEYS[1], epoch, 'PX', ARGV[1])
+local resumes = string.match(redis.call('HGET', KEYS[4], ARGV[2]) or '', '^%d+|(%d+)|') or '0'
+redis.call('ZADD', KEYS[3], lease_expiry(), ARGV[2])
+redis.call('HSET', KEYS[4], ARGV[2], epoch .. '|' .. resumes .. '|' .. ARGV[3])
+return epoch
+"""
 )
-_RELEASE = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end\nreturn 0"
-_RENEW = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end\nreturn 0"
-# KEYS[1]=mint key, KEYS[2]=complete key, ARGV[1]=epoch. Compare against the live epoch and set the
+# KEYS = lock, index; ARGV = lease TTL ms, epoch, session_id. XX: a dropped entry is not re-entered by a renewal.
+_RENEW = (
+    _LEASE_EXPIRY
+    + """
+if redis.call('GET', KEYS[1]) ~= ARGV[2] then return 0 end
+redis.call('PEXPIRE', KEYS[1], ARGV[1])
+redis.call('ZADD', KEYS[2], 'XX', lease_expiry(), ARGV[3])
+return 1
+"""
+)
+# KEYS = lock, index, entries; ARGV = epoch, session_id. A lease that already lapsed still unindexes: no successor
+# acquired, or the stored epoch would be the successor's.
+_RELEASE = (
+    _UNINDEX
+    + """
+if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
+unindex(KEYS[2], KEYS[3], ARGV[2], ARGV[1])
+return 1
+"""
+)
+# KEYS = mint, complete, index, entries; ARGV = epoch, session_id. Compare against the live epoch and set the
 # completion flag in one atomic script — a writer below the current epoch (a fenced predecessor) loses.
 _COMPLETE = (
-    "if tonumber(redis.call('GET', KEYS[1]) or '0') > tonumber(ARGV[1]) then return 0 end\n"
-    "redis.call('SET', KEYS[2], '1')\nreturn 1"
+    _UNINDEX
+    + """
+if tonumber(redis.call('GET', KEYS[1]) or '0') > tonumber(ARGV[1]) then return 0 end
+redis.call('SET', KEYS[2], '1')
+unindex(KEYS[3], KEYS[4], ARGV[2], ARGV[1])
+return 1
+"""
 )
+# KEYS = entries; ARGV = session_id.
+_RECORD_RESUME = """
+local stored = redis.call('HGET', KEYS[1], ARGV[1])
+if not stored then return 0 end
+local epoch, resumes, namespace = string.match(stored, '^(%d+)|(%d+)|(.*)$')
+redis.call('HSET', KEYS[1], ARGV[1], epoch .. '|' .. (tonumber(resumes) + 1) .. '|' .. namespace)
+return 1
+"""
 
 
 class RedisSessionLock:
@@ -73,10 +142,18 @@ class RedisSessionLock:
     def _pass_key(name: str) -> str:
         return f'maintenance:{name}'
 
-    async def acquire(self, session_id: SessionId) -> Epoch:
+    async def acquire(self, session_id: SessionId, *, namespace_id: NamespaceId) -> Epoch:
         epoch = int(
             await self._redis.eval(
-                _ACQUIRE, 2, self._lock_key(session_id), self._mint_key(session_id), str(self._ttl_ms)
+                _ACQUIRE,
+                4,
+                self._lock_key(session_id),
+                self._mint_key(session_id),
+                _RUNNING_INDEX,
+                _RUNNING_ENTRIES,
+                str(self._ttl_ms),
+                session_id,
+                namespace_id,
             )
         )
         if epoch == 0:
@@ -85,12 +162,16 @@ class RedisSessionLock:
         return Epoch(epoch)
 
     async def renew(self, session_id: SessionId, *, epoch: Epoch) -> None:
-        extended = await self._redis.eval(_RENEW, 1, self._lock_key(session_id), str(int(epoch)), str(self._ttl_ms))
+        extended = await self._redis.eval(
+            _RENEW, 2, self._lock_key(session_id), _RUNNING_INDEX, str(self._ttl_ms), str(int(epoch)), session_id
+        )
         if not extended:
             raise StaleEpochError(f'epoch {epoch} does not hold the lock for session {session_id}')
 
     async def release(self, session_id: SessionId, *, epoch: Epoch) -> None:
-        await self._redis.eval(_RELEASE, 1, self._lock_key(session_id), str(int(epoch)))
+        await self._redis.eval(
+            _RELEASE, 3, self._lock_key(session_id), _RUNNING_INDEX, _RUNNING_ENTRIES, str(int(epoch)), session_id
+        )
 
     async def current_epoch(self, session_id: SessionId) -> Epoch:
         return Epoch(int(await self._redis.get(self._mint_key(session_id)) or 0))
@@ -100,7 +181,14 @@ class RedisSessionLock:
 
     async def mark_complete(self, session_id: SessionId, *, epoch: Epoch) -> None:
         marked = await self._redis.eval(
-            _COMPLETE, 2, self._mint_key(session_id), self._complete_key(session_id), str(int(epoch))
+            _COMPLETE,
+            4,
+            self._mint_key(session_id),
+            self._complete_key(session_id),
+            _RUNNING_INDEX,
+            _RUNNING_ENTRIES,
+            str(int(epoch)),
+            session_id,
         )
         if not marked:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
@@ -121,3 +209,28 @@ class RedisSessionLock:
 
     async def try_take_pass(self, name: str, ttl: timedelta) -> bool:
         return bool(await self._redis.set(self._pass_key(name), '1', nx=True, px=ttl // timedelta(milliseconds=1)))
+
+    async def find_expired_running(self, before: datetime, limit: int) -> list[RunningSession]:
+        if limit <= 0:
+            return []
+        before_ms = (before - datetime.fromtimestamp(0, UTC)) // timedelta(milliseconds=1)
+        session_ids = await self._redis.zrangebyscore(_RUNNING_INDEX, '-inf', f'({before_ms}', start=0, num=limit)
+        if not session_ids:
+            return []
+        entries = await self._redis.hmget(_RUNNING_ENTRIES, session_ids)
+        running = []
+        # A member without an entry was unindexed after the range read; it is no longer running.
+        for session_id, entry in zip(session_ids, entries, strict=True):
+            if entry is not None:
+                _epoch, resume_count, namespace_id = entry.split('|', 2)
+                running.append(RunningSession(SessionId(session_id), NamespaceId(namespace_id), int(resume_count)))
+        return running
+
+    async def record_resume(self, session_id: SessionId) -> None:
+        await self._redis.eval(_RECORD_RESUME, 1, _RUNNING_ENTRIES, session_id)
+
+    async def drop_running(self, session_id: SessionId) -> None:
+        async with self._redis.pipeline(transaction=True) as pipeline:
+            pipeline.zrem(_RUNNING_INDEX, session_id)
+            pipeline.hdel(_RUNNING_ENTRIES, session_id)
+            await pipeline.execute()

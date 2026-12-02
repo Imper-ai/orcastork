@@ -335,7 +335,7 @@ class Orchestrator:
             return await self._run(span)
 
     async def _run(self, span: Span) -> OrchestratorResult:
-        epoch = await self._runtime.lock.acquire(self._session_id)
+        epoch = await self._runtime.lock.acquire(self._session_id, namespace_id=self._namespace_id)
         span.set_attribute('epoch', int(epoch))
         logger.info(
             'Session run started after acquiring the fencing epoch',

@@ -87,7 +87,7 @@ async def test_fx_02_committed_effect_does_not_refire_on_crash_resume(fake_clock
     # The predecessor seeded the store and its operator ran the effect to completion (the durable
     # commit landed), then the pod died before the watermark write — a successor re-runs the
     # operator from scratch.
-    epoch = await runtime.lock.acquire(SID)
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     await runtime.store.write(SID, [work_email()], epoch=epoch)
     claim = await runtime.store.claim_effect(SID, 'otp_sender:send-otp', epoch=epoch, reclaim_stale=False)
     assert claim is EffectClaim.ACQUIRED
@@ -214,7 +214,7 @@ async def test_fx_06_predecessor_mid_effect_crash_reruns_on_resume_by_default(fa
             yield RiskDataPoint.emit(0.5)
 
     # The predecessor claimed the effect and died mid-call — whether the OTP went out is unknowable.
-    epoch = await runtime.lock.acquire(SID)
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     await runtime.store.write(SID, [work_email()], epoch=epoch)
     claim = await runtime.store.claim_effect(SID, 'otp_sender:send-otp', epoch=epoch, reclaim_stale=False)
     assert claim is EffectClaim.ACQUIRED

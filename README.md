@@ -398,6 +398,10 @@ is the host's periodic `manager.redrive_stalled(limit=..., flow_for=...)`. Every
 its namespace, as `deliver` does, enters the session in a pending-input index until an ack drains
 its inbox, so the re-drive reads only the sessions that hold unprocessed input, oldest first, and
 resumes those no live orchestrator owns.
+A run whose pod died with no input waiting is the sweep's other case: `manager.resume_orphans(...)`
+reads the lock's running index, which the lease operations keep, for sessions whose lease expired a
+grace period ago, and resumes them. A session that has lost its pod on `max_resumes` (3) resumes in a
+row is marked complete instead, and logged at ERROR. `MaintenanceRunner` runs both in its sweep pass.
 
 The next three sections are the full authoring + testing guide for each type.
 
@@ -1170,7 +1174,7 @@ the map:
 |---|---|---|
 | `DataPointStore` | Session-scoped, keyed-merge, monotonic-revision blackboard **+ the session's epoch-fenced meta state** (watermarks, effect marks, wall-clock deadline, flow fingerprint). | `write`, `apply_resolved` (a sole-mutator's pre-resolved batch), `snapshot`, `revision`, `change_set_since`, `get/set_watermark`, `claim/commit/revert_effect`, `get_effect_state`, `get/set_session_deadline`, `get/set_flow_fingerprint` |
 | `Inbox` | Durable, ordered, at-least-once ingestion of user-action DataPoints, + a push wakeup for waiting sessions; poison-tolerant delivery + quarantine. | `append`, `consume`, `reclaim`, `ack`, `quarantine`, `quarantined`, `pending_count`, `wait_for_entry` |
-| `SessionLock` | Liveness lock **+ fencing epoch** (correctness) **+ completion flag**. | `acquire`→`Epoch`, `renew`, `release`, `current_epoch`, `is_held`, `mark_complete`, `is_complete` |
+| `SessionLock` | Liveness lock **+ fencing epoch** (correctness) **+ completion flag**. | `acquire`→`Epoch`, `renew`, `release`, `current_epoch`, `is_held`, `mark_complete`, `is_complete`, `find_expired_running` |
 | `AuditSink` | Durable, append-only event log; an append is replayable by the time it returns. `NullAuditSink` keeps none. | `append`, `append_many` (one batch, atomically fenced), `replay` |
 | `DurableStore` | Idempotent, OCC-guarded *curated* durable outputs, routed to the output model's `__table_name__`, + contribution markers. | `read`, `upsert`, `add_to_set` (all by `table`), `mark_contribution`, `is_contribution_marked` |
 | `DataPointArchive` | Second durable write path: live, keyed-upsert raw DataPoints (off the hot path; PII sealed via an injected `ValueCipher`). | `archive`, `archive_many` (one batch, atomically fenced), `flush`, `read`, `buffered_count` |

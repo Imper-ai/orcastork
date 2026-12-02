@@ -57,6 +57,10 @@ no migration path.
   backoff. Each run of a retry operator is marked in flight first: a later lease holder that finds the
   marker spends an attempt for it, while a stop the orchestrator makes itself (the session deadline, a
   shutdown) clears it without counting.
+- **Breaking: `SessionLock.acquire` takes `namespace_id`**, and the `SessionLock` port requires
+  `find_expired_running`, `record_resume` and `drop_running` (see orphan resume, below). A caller of
+  `acquire` passes the session's namespace; a third-party lock adapter keeps the running index in its
+  lease operations.
 
 ### Added
 
@@ -102,6 +106,19 @@ no migration path.
   again after a crash, so its emission must be idempotent. Until it commits the operator neither runs
   nor starts a fresh sequence, and gathering does not end; a hook that raises is called again on the
   operator's retry backoff (at least 1 s apart), bounded by the session deadline.
+- **Orphan resume.** The sweep pass now runs `SessionOrchestrationManager.resume_orphans` between
+  `redrive_stalled` and the host hook, resuming the sessions whose pod died mid-run. The lock keeps a
+  running index in its lease operations: `acquire` enters the session scored by its lease expiry,
+  `renew` moves the score, and `release` and `mark_complete` remove it, each in the same atomic step and
+  only for the epoch that entered it, so a superseded run never unindexes its successor (Redis: the
+  `running_sessions` sorted set, scored on the server's clock, and the `running_session` hash). The
+  sweep reads the entries whose lease expired `orphan_grace` (one lease renewal interval, 10 s) ago
+  (`SessionLock.find_expired_running`, `RunningSession` in `orcastork.ports`): a completed session, or
+  one with no state left, leaves the index, a held one is left to its owner, and any other is counted
+  (`record_resume`) and resumed. A session already resumed `max_resumes` (3) times is marked complete
+  without a run, and logged at ERROR, so a session that kills every pod resuming it stops: the host
+  sees it complete without having ended its path. Parking or completing resets the count. Both are
+  `MaintenanceRunner` settings.
 
 ### Fixed
 
