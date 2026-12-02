@@ -104,9 +104,6 @@ session-scoped `Orchestrator` (supervised by a `SessionOrchestrationManager`) sc
 - **Manager API is flow-based** — `start_session`/`resume`/`deliver` take a `FlowDefinition`
   (`flow.py`); its fingerprint backs resume drift detection. `start_session` on an existing session
   never runs it again: completed is returned as found, live as `RUNNING`, parked/orphaned is resumed.
-- **The audit never stalls a session.** Every orchestrator audit write goes through
-  `_append_audit_entries`, bounded by `audit_timeout`; a failure is logged and dropped. Only a
-  `StaleEpochError` propagates. Do not call `runtime.audit.append` directly from the orchestrator.
 - **A DataPoint identity is computed once**, at construction (`model_post_init`); an unhashable
   value raises `UnhashableValueError` there, inside the emitting operator's fault boundary.
 - **An unknown DataPoint type never fails a session.** Redis store reads skip it; inbox delivery

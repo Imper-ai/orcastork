@@ -425,7 +425,7 @@ async def test_rz_27_reclaim_keeps_distinct_counts_for_concurrently_pending_entr
     assert counts == {e1: 3, e2: 2}  # each entry mapped to its OWN times_delivered, never a shared count
 
 
-# --- 0.2.0: one runtime builder, a trimmed inbox, unknown types skipped ------------------------------
+# --- 0.3.0: one runtime builder, a trimmed inbox, unknown types skipped ------------------------------
 
 
 class TestBuiltRedisStore(StoreConformance):

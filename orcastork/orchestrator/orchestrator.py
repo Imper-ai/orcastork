@@ -98,9 +98,6 @@ DEFAULT_SESSION_DEADLINE = 300.0
 # waits on the inbox, and while operators run. Must be shorter than the lock adapter's TTL. A renew
 # that finds a higher epoch raises and is turned into a clean SUPERSEDED stop.
 DEFAULT_LEASE_RENEW_INTERVAL = 10.0
-# The bound on one audit write. The audit is a record of the session, not part of it, so a write that
-# fails or outlives this is logged and dropped rather than stalling the run.
-DEFAULT_AUDIT_TIMEOUT = 5.0
 # How many deliveries a valid-but-unappliable inbox entry gets before it is quarantined instead
 # of redelivered: enough for a transient store fault to clear, small enough that a persistently
 # bad entry cannot grind against the store for the session's whole lifetime.
@@ -210,7 +207,6 @@ class Orchestrator:
         retry_policy: RetryPolicy | None = None,
         flow_identity: FlowIdentity | None = None,
         fresh_deadline: bool = False,
-        audit_timeout: float = DEFAULT_AUDIT_TIMEOUT,
     ) -> None:
         self._session_id = session_id
         self._namespace_id = namespace_id
@@ -232,7 +228,6 @@ class Orchestrator:
         self._session_deadline = DEFAULT_SESSION_DEADLINE if session_deadline is None else session_deadline
         self._park_after = park_after
         self._lease_renew_interval = lease_renew_interval
-        self._audit_timeout = audit_timeout
         self._max_inbox_deliveries = (
             DEFAULT_MAX_INBOX_DELIVERIES if max_inbox_deliveries is None else max_inbox_deliveries
         )
@@ -343,17 +338,15 @@ class Orchestrator:
             # A terminal activation failure means a whole dependent subgraph silently disappeared for
             # the session — that must be visible in the audit trail, mirroring _audit_capability.
             async def audit_terminal_activation_failure(capability_id: CapabilityId, error: Exception) -> None:
-                await self._append_audit_entries(
-                    [
-                        AuditLogEntry(
-                            session_id=self._session_id,
-                            namespace_id=self._namespace_id,
-                            epoch=epoch,
-                            timestamp=self._runtime.clock.now(),
-                            kind=AuditKind.CAPABILITY_ACTIVATION_FAILED,
-                            capability=CapabilityAuditInfo(capability_id=capability_id, error=str(error)),
-                        )
-                    ]
+                await self._runtime.audit.append(
+                    AuditLogEntry(
+                        session_id=self._session_id,
+                        namespace_id=self._namespace_id,
+                        epoch=epoch,
+                        timestamp=self._runtime.clock.now(),
+                        kind=AuditKind.CAPABILITY_ACTIVATION_FAILED,
+                        capability=CapabilityAuditInfo(capability_id=capability_id, error=str(error)),
+                    )
                 )
 
             activator = CapabilityActivator(
@@ -597,19 +590,17 @@ class Orchestrator:
                 stored_fingerprint=stored,
                 current_fingerprint=current,
             )
-            await self._append_audit_entries(
-                [
-                    AuditLogEntry(
-                        session_id=self._session_id,
-                        namespace_id=self._namespace_id,
-                        epoch=epoch,
-                        timestamp=self._runtime.clock.now(),
-                        kind=AuditKind.FLOW_DRIFT_DETECTED,
-                        flow=FlowAuditInfo(
-                            flow_name=self._flow_identity.name, stored_fingerprint=stored, current_fingerprint=current
-                        ),
-                    )
-                ]
+            await self._runtime.audit.append(
+                AuditLogEntry(
+                    session_id=self._session_id,
+                    namespace_id=self._namespace_id,
+                    epoch=epoch,
+                    timestamp=self._runtime.clock.now(),
+                    kind=AuditKind.FLOW_DRIFT_DETECTED,
+                    flow=FlowAuditInfo(
+                        flow_name=self._flow_identity.name, stored_fingerprint=stored, current_fingerprint=current
+                    ),
+                )
             )
         await self._runtime.store.set_flow_fingerprint(self._session_id, current, epoch=epoch)
 
@@ -1529,17 +1520,15 @@ class Orchestrator:
             reason=reason,
             delivery_count=delivery_count,
         )
-        await self._append_audit_entries(
-            [
-                AuditLogEntry(
-                    session_id=self._session_id,
-                    namespace_id=self._namespace_id,
-                    epoch=epoch,
-                    timestamp=self._runtime.clock.now(),
-                    kind=AuditKind.INBOX_ENTRY_QUARANTINED,
-                    inbox=InboxAuditInfo(entry_id=entry_id, reason=reason, delivery_count=delivery_count),
-                )
-            ]
+        await self._runtime.audit.append(
+            AuditLogEntry(
+                session_id=self._session_id,
+                namespace_id=self._namespace_id,
+                epoch=epoch,
+                timestamp=self._runtime.clock.now(),
+                kind=AuditKind.INBOX_ENTRY_QUARANTINED,
+                inbox=InboxAuditInfo(entry_id=entry_id, reason=reason, delivery_count=delivery_count),
+            )
         )
 
     async def _merge(
@@ -1592,39 +1581,20 @@ class Orchestrator:
                         epoch=epoch,
                     )
                 )
+        await self._append_audit_entries(audit_entries)
         # One count per DataPoint presented at the sole-mutator merge point, emitted only AFTER the audit
-        # append succeeded — the count rides the audit seam, so a dropped append leaves neither the row nor
+        # append succeeded — the count rides the audit seam, so a failed append leaves neither the row nor
         # the count behind and the metric can never disagree with the replayed trail.
-        if await self._append_audit_entries(audit_entries):
-            for kind in merge_kinds:
-                self._runtime.telemetry.data_points_merged_total.add(1, {'kind': kind})
+        for kind in merge_kinds:
+            self._runtime.telemetry.data_points_merged_total.add(1, {'kind': kind})
         await self._archive_entries(archive_entries)
 
-    async def _append_audit_entries(self, entries: Sequence[AuditLogEntry]) -> bool:
-        """Append to the audit, bounded; ``False`` when the write failed and the entries were dropped.
-
-        The audit records the session, it does not drive it: a sink that raises or hangs (a slow or
-        unreachable database) is logged and dropped, never allowed to stall or crash the run. Fencing
-        is the one exception — a stale epoch means a successor owns the session, so it still stops this run.
-        """
-        if not entries:
-            return True
+    async def _append_audit_entries(self, entries: Sequence[AuditLogEntry]) -> None:
         # The batch variant only when more than one entry is in hand; single-event paths keep append.
-        audit = self._runtime.audit
-        write = audit.append(entries[0]) if len(entries) == 1 else audit.append_many(entries)
-        try:
-            await asyncio.wait_for(write, timeout=self._audit_timeout)
-        except StaleEpochError:
-            raise
-        except Exception:  # audit fault-isolation boundary
-            logger.opt(exception=True).warning(
-                'Audit write failed or timed out; its entries were dropped',
-                session_id=self._session_id,
-                entry_count=len(entries),
-                audit_timeout=self._audit_timeout,
-            )
-            return False
-        return True
+        if len(entries) == 1:
+            await self._runtime.audit.append(entries[0])
+        elif entries:
+            await self._runtime.audit.append_many(entries)
 
     async def _archive_entries(self, entries: Sequence[ArchivedDataPoint]) -> None:
         if len(entries) == 1:
@@ -1762,16 +1732,14 @@ class Orchestrator:
         )
 
     async def _audit_session_parked(self, epoch: Epoch) -> None:
-        await self._append_audit_entries(
-            [
-                AuditLogEntry(
-                    session_id=self._session_id,
-                    namespace_id=self._namespace_id,
-                    epoch=epoch,
-                    timestamp=self._runtime.clock.now(),
-                    kind=AuditKind.SESSION_PARKED,
-                )
-            ]
+        await self._runtime.audit.append(
+            AuditLogEntry(
+                session_id=self._session_id,
+                namespace_id=self._namespace_id,
+                epoch=epoch,
+                timestamp=self._runtime.clock.now(),
+                kind=AuditKind.SESSION_PARKED,
+            )
         )
 
     async def _audit_capability(self, capability_id: CapabilityId, epoch: Epoch) -> None:
@@ -1780,17 +1748,15 @@ class Orchestrator:
             session_id=self._session_id,
             capability_id=capability_id,
         )
-        await self._append_audit_entries(
-            [
-                AuditLogEntry(
-                    session_id=self._session_id,
-                    namespace_id=self._namespace_id,
-                    epoch=epoch,
-                    timestamp=self._runtime.clock.now(),
-                    kind=AuditKind.CAPABILITY_ACTIVATED,
-                    capability=CapabilityAuditInfo(capability_id=capability_id),
-                )
-            ]
+        await self._runtime.audit.append(
+            AuditLogEntry(
+                session_id=self._session_id,
+                namespace_id=self._namespace_id,
+                epoch=epoch,
+                timestamp=self._runtime.clock.now(),
+                kind=AuditKind.CAPABILITY_ACTIVATED,
+                capability=CapabilityAuditInfo(capability_id=capability_id),
+            )
         )
 
     def _count_session(self, status: SessionStatus, span: Span) -> None:
@@ -1819,24 +1785,22 @@ class Orchestrator:
         # many run dispositions (including SKIPPED and the terminal DEAD_LETTERED record) the
         # session produced.
         self._runtime.telemetry.operator_runs_total.add(1, {'operator_id': operator_id, 'outcome': outcome.value})
-        await self._append_audit_entries(
-            [
-                AuditLogEntry(
-                    session_id=self._session_id,
-                    namespace_id=self._namespace_id,
-                    epoch=epoch,
-                    timestamp=self._runtime.clock.now(),
-                    operator_id=operator_id,
-                    kind=AuditKind.OPERATOR_INVOKED,
-                    operator=OperatorAuditInfo(
-                        outcome=outcome,
-                        run_count=run_count,
-                        attempt=attempt,
-                        run_seconds=run_seconds,
-                        error=None if error is None else str(error),
-                    ),
-                )
-            ]
+        await self._runtime.audit.append(
+            AuditLogEntry(
+                session_id=self._session_id,
+                namespace_id=self._namespace_id,
+                epoch=epoch,
+                timestamp=self._runtime.clock.now(),
+                operator_id=operator_id,
+                kind=AuditKind.OPERATOR_INVOKED,
+                operator=OperatorAuditInfo(
+                    outcome=outcome,
+                    run_count=run_count,
+                    attempt=attempt,
+                    run_seconds=run_seconds,
+                    error=None if error is None else str(error),
+                ),
+            )
         )
 
     async def _audit_capability_invocation(
@@ -1854,15 +1818,13 @@ class Orchestrator:
             parameter_keys=sorted(parameters),
         )
         redacted = {key: '<redacted>' for key in parameters}
-        await self._append_audit_entries(
-            [
-                AuditLogEntry(
-                    session_id=self._session_id,
-                    namespace_id=self._namespace_id,
-                    epoch=epoch,
-                    timestamp=self._runtime.clock.now(),
-                    kind=AuditKind.CAPABILITY_INVOKED,
-                    capability=CapabilityAuditInfo(capability_id=capability_id, action=action, parameters=redacted),
-                )
-            ]
+        await self._runtime.audit.append(
+            AuditLogEntry(
+                session_id=self._session_id,
+                namespace_id=self._namespace_id,
+                epoch=epoch,
+                timestamp=self._runtime.clock.now(),
+                kind=AuditKind.CAPABILITY_INVOKED,
+                capability=CapabilityAuditInfo(capability_id=capability_id, action=action, parameters=redacted),
+            )
         )
