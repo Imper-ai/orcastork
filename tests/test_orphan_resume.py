@@ -49,12 +49,17 @@ class _StoreUnreachableError(ConnectionError):
     pass
 
 
+async def _nothing(_lock: InMemorySessionLock, _session_id: SessionId) -> None:
+    return None
+
+
 class _RacingLock(InMemorySessionLock):
     """A lock where something happens to each session between the sweep's index read and its checks."""
 
     def __init__(self, clock: FakeClock, race: Callable[[InMemorySessionLock, SessionId], Awaitable[None]]) -> None:
         super().__init__(clock)
         self._race = race
+        self.race_after_held_check: Callable[[InMemorySessionLock, SessionId], Awaitable[None]] = _nothing
         self.recorded_resumes = 0
 
     async def find_expired_running(self, before: datetime, limit: int) -> list[RunningSession]:
@@ -62,6 +67,11 @@ class _RacingLock(InMemorySessionLock):
         for session in running:
             await self._race(self, session.session_id)
         return running
+
+    async def is_held(self, session_id: SessionId) -> bool:
+        held = await super().is_held(session_id)
+        await self.race_after_held_check(self, session_id)
+        return held
 
     async def record_resume(self, session_id: SessionId, *, epoch: Epoch, resume_count: int) -> bool:
         self.recorded_resumes += 1
@@ -319,3 +329,24 @@ async def test_a_run_cancelled_on_every_resume_is_not_capped(fake_clock: FakeClo
     assert resumed == 1
     assert await runtime.lock.is_complete(SID)
     assert records == []
+
+
+async def test_a_capped_session_taken_after_the_held_check_is_not_marked_complete(fake_clock: FakeClock) -> None:
+    async def another_pod_takes_it(lock: InMemorySessionLock, session_id: SessionId) -> None:
+        await lock.acquire(session_id, namespace_id=NAMESPACE)
+
+    lock = _RacingLock(fake_clock, _nothing)
+    lock.race_after_held_check = another_pod_takes_it
+    runtime = replace(build_in_memory_runtime(fake_clock), lock=lock)
+    manager = SessionOrchestrationManager(runtime)
+    await _run_died_mid_run(runtime)
+    fake_clock.advance(PAST_TTL_AND_GRACE)
+
+    with capture_logs('ERROR') as records:
+        await manager.resume_orphans(
+            now=fake_clock.now(), limit=10, flow_for=lambda _session_id: _flow(), max_resumes=0
+        )
+
+    assert not await lock.is_complete(SID)
+    assert await lock.current_epoch(SID) == 2
+    assert [record['message'] for record in records] == ['Resuming a session whose pod died mid-run failed']

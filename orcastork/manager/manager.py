@@ -565,7 +565,8 @@ class SessionOrchestrationManager:
                 if await lock.is_held(session_id):
                     continue
                 if orphan.resume_count >= max_resumes:
-                    await lock.mark_complete(session_id, epoch=await lock.current_epoch(session_id))
+                    # The epoch read, not the current one: a pod that took the session since then fences this mark.
+                    await lock.mark_complete(session_id, epoch=orphan.epoch)
                     logger.error(
                         'Session lost its pod on every resume; marked complete without resuming it again',
                         session_id=session_id,

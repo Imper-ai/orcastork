@@ -399,9 +399,10 @@ its namespace, as `deliver` does, enters the session in a pending-input index un
 its inbox, so the re-drive reads only the sessions that hold unprocessed input, oldest first, and
 resumes those no live orchestrator owns.
 A run whose pod died, or that raised, with no input waiting is the sweep's other case:
-`manager.resume_orphans(...)` reads the lock's running index, which the lease operations keep and only a
-park or completion leaves, for sessions whose lease expired a grace period ago, and resumes them. A session that has lost its pod on `max_resumes` (3) resumes in a
-row is marked complete instead, and logged at ERROR. `MaintenanceRunner` runs both in its sweep pass.
+`manager.resume_orphans(...)` reads the lock's running index, which the lease operations keep and
+only a park or completion leaves, for sessions whose lease expired a grace period ago, and resumes
+them. A session that has lost its pod on `max_resumes` (3) resumes in a row is marked complete
+instead, and logged at ERROR. `MaintenanceRunner` runs both in its sweep pass.
 
 The next three sections are the full authoring + testing guide for each type.
 
