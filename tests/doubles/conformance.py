@@ -699,6 +699,16 @@ class LockConformance:
         await lock.clear_complete(SID)
         assert await lock.is_complete(SID) is False  # no error, still false
 
+    async def test_lock_a_pass_token_goes_to_one_taker_until_it_expires(
+        self, lock: SessionLock, advance_time: Callable[[float], None]
+    ) -> None:
+        ttl = timedelta(seconds=60)
+        assert await lock.try_take_pass('sweep', ttl) is True
+        assert await lock.try_take_pass('sweep', ttl) is False
+        assert await lock.try_take_pass('timer', ttl) is True
+        advance_time(61.0)
+        assert await lock.try_take_pass('sweep', ttl) is True
+
 
 class AuditSinkConformance:
     @staticmethod

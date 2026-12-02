@@ -10,6 +10,7 @@ single compare-and-set against the live epoch — a fenced predecessor can never
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Protocol
 
 from ..ids import Epoch, SessionId
@@ -64,5 +65,13 @@ class SessionLock(Protocol):
         mark_complete again once it has re-aggregated. This does NOT reset or alter the epoch
         counter — the re-open still acquires a fresh, strictly higher epoch so the re-aggregation
         write is fenced against any stale predecessor.
+        """
+        ...
+
+    async def try_take_pass(self, name: str, ttl: timedelta) -> bool:
+        """Take the cluster-wide token for the maintenance pass ``name`` for ``ttl``, if no one holds it.
+
+        ``True`` means this caller runs the pass. The token is never released: it expires after ``ttl``,
+        so a holder that dies costs one pass.
         """
         ...

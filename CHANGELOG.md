@@ -49,6 +49,11 @@ no migration path.
   now indexes what it appends.
 - **`append_input` and `drive`**, the two halves of `deliver`, so an ingress can answer once its
   input is durable and drive the session in the background.
+- **`MaintenanceRunner`** (`orcastork.manager`), the host's periodic backstop. Every pod starts it with
+  its manager and calls `stop()` before closing its clients. Its sweep pass, about once a minute, runs
+  `redrive_stalled`, then an optional `SweepHook` the host passes, under a timeout. A pass takes a
+  cluster-wide token first (`SessionLock.try_take_pass`), so it runs on one pod per interval. Waits are
+  jittered, the first pass starts at a random offset, and a failed pass backs off before the next.
 
 ### Fixed
 
