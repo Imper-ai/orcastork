@@ -17,7 +17,7 @@ from .change_set import (
 )
 from .cooldown_gate import CooldownGate
 from .datapoint_archive import DataPointArchive, NullDataPointArchive
-from .datapoint_store import DataPointReader, DataPointStore, EffectClaim
+from .datapoint_store import DataPointReader, DataPointStore, EffectClaim, RetryState
 from .durable_store import DurableStore, NullDurableStore
 from .inbox import Inbox
 from .rate_limiter import NullRateLimiter, RateLimiter
@@ -46,6 +46,7 @@ __all__ = [
     'PendingSession',
     'QuarantinedEntry',
     'RateLimiter',
+    'RetryState',
     'SessionLock',
     'TimerStore',
     'VersionedDocument',

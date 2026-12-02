@@ -44,6 +44,19 @@ no migration path.
   outlive the timer too. They use `PEXPIRE ... NX` and `GT`, which need Redis 7.0 or later. The Redis
   store, inbox and lock take the runtime's `clock`, to turn a timer's due time into a TTL. A timer that
   fires after `session_deadline` wakes a session with no budget left, so size the deadline to the timers.
+- **Breaking: the `DataPointStore` port requires `get_retry_state` and `set_retry_state`**, epoch-fenced
+  like the watermark (Redis: the `retry:{session}` hash, slid with the session's other keys). A
+  third-party store adapter implements both.
+- **An operator's retry survives a park, a takeover and a dead pod.** The attempt count and the owed
+  relaunch are stored in the session (`RetryState`, `orcastork.ports`) instead of the orchestrator's
+  memory, and a resume on any pod restores them. A failure, a timeout or `RetryLater` arms the relaunch
+  both in memory and as a durable `retry:{operator_id}` timer carrying the internal `RetryDue` data
+  point, which the orchestrator consumes off the inbox without merging and ignores once the stored state
+  no longer owes that attempt. A backoff that outlasts `park_after` now parks a session waiting on
+  `completes_when`, and the timer resumes it; an inbox wait no longer holds off input during a retry's
+  backoff. Each run of a retry operator is marked in flight first: a later lease holder that finds the
+  marker spends an attempt for it, while a stop the orchestrator makes itself (the session deadline, a
+  shutdown) clears it without counting.
 
 ### Added
 
@@ -77,6 +90,18 @@ no migration path.
   (wired by both runtime builders), `OrchestratorRuntime.timers`, `extend_ttl` on the `DataPointStore`,
   `Inbox` and `SessionLock` ports, `Inbox.append_if_exists` (an append that never recreates an expired
   inbox, used for timer delivery), `SessionTimers` and `InvalidTimerError`.
+- **`RetryPolicy.max_delay`**, which caps `base_delay * 2**attempt` before the jitter.
+- **`OperatorContext.attempt`** (`Attempt`: `number`, 1-based, and `is_last`), set for an operator whose
+  policy declares `retry`.
+- **`RetryLater`** (`orcastork.exceptions`): a run that raises it spends an attempt like a failure,
+  logged at INFO rather than as an error.
+- **`Operator.on_exhausted(context)`**, called once per spent retry budget; its emissions merge like
+  a run's, and it yields nothing by default. The exhausted state is stored first, then the hook runs
+  under the effect mark `exhausted:{operator_id}:{generation}` (`RetryState.generation` counts the
+  operator's failure sequences), and the state is cleared once the mark commits: the hook runs once, or
+  again after a crash, so its emission must be idempotent. Until it commits the operator neither runs
+  nor starts a fresh sequence, and gathering does not end; a hook that raises is called again on the
+  operator's retry backoff (at least 1 s apart), bounded by the session deadline.
 - **`SessionOrchestrationManager.close`**, which cancels the runs the manager started in the background
   (timer drives and deferred rechecks) and waits for them to unwind, each releasing its lease. The host
   awaits it after `MaintenanceRunner.stop()` and before closing its clients, so no run is left on a

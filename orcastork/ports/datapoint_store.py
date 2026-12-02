@@ -8,6 +8,7 @@ with :class:`~orcastork.exceptions.StaleEpochError` (no partial write).
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Any, Final, Protocol
@@ -47,6 +48,18 @@ class EffectClaim(Enum):
     ALREADY_COMMITTED = 'already_committed'  # the effect ran to completion in some earlier attempt
     PENDING_SAME_EPOCH = 'pending_same_epoch'  # a duplicate claim within this run — do not run the effect
     PENDING_STALE_EPOCH = 'pending_stale_epoch'  # a predecessor died mid-effect; its outcome is unknown
+
+
+@dataclass(frozen=True)
+class RetryState:
+    """An operator's retry sequence, kept in the session so a park, a takeover or a dead pod keeps it."""
+
+    failed_attempts: int
+    relaunch_at: datetime | None  # when the owed relaunch is due; None when none is owed
+    in_flight: bool  # a run started and has not finished; a later lease holder counts it as failed
+    is_exhausted: bool  # the budget is spent and the exhaustion hook has not yet committed
+    # Which failure sequence this is, kept across clears: each spent budget's hook gets a mark of its own.
+    generation: int = 0
 
 
 class DataPointReader(Protocol):
@@ -106,6 +119,16 @@ class DataPointStore(DataPointReader, Protocol):
         self, session_id: SessionId, operator_id: OperatorId, revision: Revision, *, epoch: Epoch
     ) -> None:
         """Persist an operator's watermark (epoch-guarded session state)."""
+        ...
+
+    async def get_retry_state(self, session_id: SessionId, operator_id: OperatorId) -> RetryState | None:
+        """An operator's stored retry state, or ``None`` when none was ever stored (the operator never failed)."""
+        ...
+
+    async def set_retry_state(
+        self, session_id: SessionId, operator_id: OperatorId, state: RetryState | None, *, epoch: Epoch
+    ) -> None:
+        """Persist an operator's retry state, or delete it with ``None`` (epoch-guarded session state)."""
         ...
 
     async def claim_effect(

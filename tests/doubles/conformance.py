@@ -41,6 +41,7 @@ from orcastork.ports import (
     InboxEntry,
     PendingSession,
     PoisonInboxEntry,
+    RetryState,
     SessionLock,
 )
 from orcastork.ports.timer_store import DueTimer, TimerStore
@@ -331,6 +332,34 @@ class StoreConformance:
         with pytest.raises(StaleEpochError):
             await store.write(SID, [work_email('a@e.example')], epoch=Epoch(4))
         assert len((await store.snapshot(SID)).all()) == 0  # the fenced write left nothing
+
+    async def test_store_28_retry_state_roundtrips_and_none_deletes_it(self, store: DataPointStore) -> None:
+        owed = RetryState(2, relaunch_at=T1, in_flight=False, is_exhausted=False, generation=3)
+        assert await store.get_retry_state(SID, OP) is None
+        await store.set_retry_state(SID, OP, owed, epoch=Epoch(1))
+        assert await store.get_retry_state(SID, OP) == owed
+        started = RetryState(2, relaunch_at=None, in_flight=True, is_exhausted=False)
+        await store.set_retry_state(SID, OP, started, epoch=Epoch(1))
+        assert await store.get_retry_state(SID, OP) == started
+        await store.set_retry_state(SID, OP, None, epoch=Epoch(1))
+        assert await store.get_retry_state(SID, OP) is None
+
+    async def test_store_29_retry_state_writes_are_epoch_guarded(self, store: DataPointStore) -> None:
+        exhausted = RetryState(3, relaunch_at=None, in_flight=False, is_exhausted=True)
+        started = RetryState(1, relaunch_at=None, in_flight=True, is_exhausted=False)
+        await store.set_retry_state(SID, OP, exhausted, epoch=Epoch(2))
+        with pytest.raises(StaleEpochError):
+            await store.set_retry_state(SID, OP, started, epoch=Epoch(1))
+        with pytest.raises(StaleEpochError):
+            await store.set_retry_state(SID, OP, None, epoch=Epoch(1))
+        assert await store.get_retry_state(SID, OP) == exhausted  # neither fenced write landed
+        with pytest.raises(StaleEpochError):  # and the retry write advanced the session's fence
+            await store.set_watermark(SID, OP, Revision(1), epoch=Epoch(1))
+
+    async def test_store_30_retry_states_are_per_session_and_operator(self, store: DataPointStore) -> None:
+        await store.set_retry_state(SID, OP, RetryState(1, T1, in_flight=False, is_exhausted=False), epoch=Epoch(1))
+        assert await store.get_retry_state(OTHER_SID, OP) is None
+        assert await store.get_retry_state(SID, OperatorId('cnf-other-op')) is None
 
 
 class InboxConformance:

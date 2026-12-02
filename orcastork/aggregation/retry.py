@@ -25,6 +25,7 @@ class RetryPolicy:
     max_attempts: int = 5
     base_delay: float = 0.05  # seconds; the schedule is base * 2**attempt
     jitter: float = 0.2  # ±20% multiplicative jitter
+    max_delay: float | None = None  # seconds; caps base * 2**attempt before the jitter
 
     def __post_init__(self) -> None:
         # Fail fast on a misconfigured policy rather than dead-lettering immediately (max_attempts < 1)
@@ -35,6 +36,8 @@ class RetryPolicy:
             raise ValueError(f'base_delay must be >= 0.0, got {self.base_delay}')
         if not 0.0 <= self.jitter <= 1.0:
             raise ValueError(f'jitter must be within [0.0, 1.0], got {self.jitter}')
+        if self.max_delay is not None and self.max_delay < 0.0:
+            raise ValueError(f'max_delay must be >= 0.0, got {self.max_delay}')
 
 
 def seed_for(*parts: str) -> int:
@@ -45,10 +48,10 @@ def seed_for(*parts: str) -> int:
 def backoff_delays(policy: RetryPolicy, *, seed: int) -> list[float]:
     """The jittered exponential backoff schedule — deterministic for a given seed."""
     rng = random.Random(seed)
-    return [
-        policy.base_delay * (2**attempt) * (1 + rng.uniform(-policy.jitter, policy.jitter))
-        for attempt in range(policy.max_attempts)
-    ]
+    delays = [policy.base_delay * 2**attempt for attempt in range(policy.max_attempts)]
+    if policy.max_delay is not None:
+        delays = [min(policy.max_delay, delay) for delay in delays]
+    return [delay * (1 + rng.uniform(-policy.jitter, policy.jitter)) for delay in delays]
 
 
 async def run_with_retry(

@@ -29,6 +29,7 @@ from orcastork.ids import CapabilityId, Epoch, NamespaceId, OperatorId, SessionI
 from orcastork.manager import SessionOrchestrationManager
 from orcastork.operators import Operator, OperatorContext, OperatorPolicy
 from orcastork.orchestrator import Orchestrator, SessionStatus
+from orcastork.ports import RetryState
 from orcastork.runtime import OrchestratorRuntime, build_in_memory_runtime
 
 from .doubles.capabilities import make_capability
@@ -186,6 +187,10 @@ async def test_lls_05_an_armed_retry_becomes_terminal_when_its_operator_loses_re
     assert any('lost readiness' in record['message'] for record in records)
     # Terminal like any failure: the watermark the retry held back advances to what the failed run saw.
     assert await runtime.store.get_watermark(SID, OperatorId('flaky')) is not None
+    assert await runtime.store.get_retry_state(SID, OperatorId('flaky')) == RetryState(
+        0, None, in_flight=False, is_exhausted=False, generation=1
+    )  # nothing is owed any more
+    assert await runtime.timers.claim_due(fake_clock.now() + timedelta(days=1), 10, timedelta(seconds=30)) == []
     assert fake_clock.monotonic() == 0.0  # nothing waited out a window that could never fire
 
 

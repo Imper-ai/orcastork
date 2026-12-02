@@ -17,7 +17,7 @@ from ...datapoints import BaseDataPoint, DataPointView, identity_key
 from ...exceptions import StaleEpochError
 from ...ids import Epoch, OperatorId, Revision, SessionId
 from ...ports.change_set import ChangeSet
-from ...ports.datapoint_store import EFFECT_COMMITTED, EffectClaim, effect_pending_state
+from ...ports.datapoint_store import EFFECT_COMMITTED, EffectClaim, RetryState, effect_pending_state
 
 
 @dataclass
@@ -33,6 +33,7 @@ class _SessionState:
     revision: int = 0
     max_epoch: int = 0
     watermarks: dict[OperatorId, int] = field(default_factory=dict)
+    retry_states: dict[OperatorId, RetryState] = field(default_factory=dict)
     effects: dict[str, str] = field(default_factory=dict)  # effect_key → 'pending:<epoch>' | 'committed'
     deadline: datetime | None = None  # the persisted wall-clock session deadline (set once, rehydrated on resume)
     flow_fingerprint: str | None = None  # the latest flow that drove the session (drift detection on resume)
@@ -131,6 +132,19 @@ class InMemoryDataPointStore:
         state = self._state(session_id)
         self._guard_epoch(state, epoch)
         state.watermarks[operator_id] = revision
+
+    async def get_retry_state(self, session_id: SessionId, operator_id: OperatorId) -> RetryState | None:
+        return self._state(session_id).retry_states.get(operator_id)
+
+    async def set_retry_state(
+        self, session_id: SessionId, operator_id: OperatorId, state: RetryState | None, *, epoch: Epoch
+    ) -> None:
+        session = self._state(session_id)
+        self._guard_epoch(session, epoch)
+        if state is None:
+            session.retry_states.pop(operator_id, None)
+        else:
+            session.retry_states[operator_id] = state
 
     async def claim_effect(
         self, session_id: SessionId, effect_key: str, *, epoch: Epoch, reclaim_stale: bool
