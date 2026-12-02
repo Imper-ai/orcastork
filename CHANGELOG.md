@@ -60,8 +60,8 @@ no migration path.
 - **`append_input` and `drive`**, the two halves of `deliver`, so an ingress can answer once its
   input is durable and drive the session in the background.
 - **`MaintenanceRunner`** (`orcastork.manager`), the host's periodic backstop. Every pod starts it with
-  its manager and calls `stop()` before closing its clients. Its sweep pass, about once a minute, runs
-  `redrive_stalled`, then an optional `SweepHook` the host passes, under a timeout. A pass takes a
+  its manager and, on shutdown, awaits `stop()`, then `manager.close()`, then closes its clients. Its
+  sweep pass, about once a minute, runs `redrive_stalled`, then an optional `SweepHook` the host passes, under a timeout. A pass takes a
   cluster-wide token first (`SessionLock.try_take_pass`), so it runs on one pod per interval. Waits are
   jittered, the first pass starts at a random offset, and a failed pass backs off before the next.
 - **Durable timers.** A timer delivers a DataPoint to a session's inbox at a due time, keyed by
@@ -77,6 +77,10 @@ no migration path.
   (wired by both runtime builders), `OrchestratorRuntime.timers`, `extend_ttl` on the `DataPointStore`,
   `Inbox` and `SessionLock` ports, `Inbox.append_if_exists` (an append that never recreates an expired
   inbox, used for timer delivery), `SessionTimers` and `InvalidTimerError`.
+- **`SessionOrchestrationManager.close`**, which cancels the runs the manager started in the background
+  (timer drives and deferred rechecks) and waits for them to unwind, each releasing its lease. The host
+  awaits it after `MaintenanceRunner.stop()` and before closing its clients, so no run is left on a
+  closed client.
 
 ### Fixed
 

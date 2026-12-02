@@ -373,6 +373,39 @@ async def test_a_hanging_sweep_hook_does_not_delay_a_due_timer(fake_clock: FakeC
     assert await runtime.lock.is_complete(SID)
 
 
+async def test_close_cancels_a_timer_driven_run_and_releases_its_lease(fake_clock: FakeClock) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    manager = SessionOrchestrationManager(runtime)
+    started = asyncio.Event()
+
+    class _Blocking(Operator):
+        policy = OperatorPolicy(rerun_on_new_data=False, timeout=timedelta(hours=1))
+        depends_on = frozenset({ChatAnswerDataPoint})
+        produces = frozenset({RiskDataPoint})
+
+        async def run(self, _ctx: OperatorContext) -> AsyncIterator[DataPointEmission]:
+            started.set()
+            await asyncio.Event().wait()
+            yield RiskDataPoint.emit(0.3)
+
+    _Blocking.operator_id = OperatorId('blocking')
+    flow = _parking_flow(_Blocking)
+    await manager.start_session(session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()])
+    await _arm(manager, SID, fake_clock.now())
+    await _runner(manager, fake_clock, flow).run_timer_pass(fake_clock.now())
+    async with asyncio.timeout(_GUARD_SECONDS):
+        await started.wait()
+    assert await runtime.lock.is_held(SID)
+
+    async with asyncio.timeout(_GUARD_SECONDS):
+        await manager.close()
+        await manager.close()
+
+    assert manager._drive_tasks == set()
+    assert not await runtime.lock.is_held(SID)
+    assert not await runtime.lock.is_complete(SID)
+
+
 async def test_an_operator_arms_a_timer_from_its_context(fake_clock: FakeClock) -> None:
     runtime = build_in_memory_runtime(fake_clock)
     manager = SessionOrchestrationManager(runtime)
