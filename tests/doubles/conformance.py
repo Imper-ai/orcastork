@@ -759,10 +759,10 @@ class LockConformance:
     async def test_lock_running_a_session_is_found_once_its_lease_expires(
         self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
     ) -> None:
-        await lock.acquire(SID, namespace_id=NAMESPACE)
+        epoch = await lock.acquire(SID, namespace_id=NAMESPACE)
         assert await lock.find_expired_running(now(), 10) == []
         advance_time(31.0)
-        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, 0)]
+        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, epoch, 0)]
 
     async def test_lock_running_a_renewal_moves_the_expiry(
         self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
@@ -775,27 +775,38 @@ class LockConformance:
         advance_time(11.0)
         assert [running.session_id for running in await lock.find_expired_running(now(), 10)] == [SID]
 
-    async def test_lock_running_release_and_completion_unindex(
+    async def test_lock_running_a_parking_release_and_completion_unindex(
         self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
     ) -> None:
-        released = await lock.acquire(SID, namespace_id=NAMESPACE)
+        parked = await lock.acquire(SID, namespace_id=NAMESPACE)
         completed = await lock.acquire(OTHER_SID, namespace_id=NAMESPACE)
-        await lock.release(SID, epoch=released)
+        await lock.release(SID, epoch=parked, unindex=True)
         await lock.mark_complete(OTHER_SID, epoch=completed)
         advance_time(31.0)
         assert await lock.find_expired_running(now(), 10) == []
+
+    async def test_lock_running_any_other_release_frees_the_lease_and_keeps_the_entry(
+        self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
+    ) -> None:
+        epoch = await lock.acquire(SID, namespace_id=NAMESPACE)
+        await lock.release(SID, epoch=epoch)
+        assert not await lock.is_held(SID)
+        assert await lock.find_expired_running(now(), 10) == []
+        advance_time(31.0)
+        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, epoch, 0)]
 
     async def test_lock_running_a_superseded_epoch_cannot_unindex_its_successor(
         self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
     ) -> None:
         stale = await lock.acquire(SID, namespace_id=NAMESPACE)
         advance_time(31.0)
-        await lock.acquire(SID, namespace_id=NAMESPACE)
-        await lock.release(SID, epoch=stale)
+        successor = await lock.acquire(SID, namespace_id=NAMESPACE)
+        await lock.release(SID, epoch=stale, unindex=True)
+        await lock.drop_running(SID, epoch=stale)
         with pytest.raises(StaleEpochError):
             await lock.mark_complete(SID, epoch=stale)
         advance_time(31.0)
-        assert [running.session_id for running in await lock.find_expired_running(now(), 10)] == [SID]
+        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, successor, 0)]
 
     async def test_lock_running_reads_oldest_expiry_first_up_to_the_limit(
         self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
@@ -807,30 +818,39 @@ class LockConformance:
         assert [running.session_id for running in await lock.find_expired_running(now(), 1)] == [OTHER_SID]
         assert [running.session_id for running in await lock.find_expired_running(now(), 10)] == [OTHER_SID, SID]
 
-    async def test_lock_running_the_resume_count_survives_a_takeover_and_resets_on_release(
+    async def test_lock_running_a_resume_counts_only_against_the_entry_it_read(
         self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
     ) -> None:
-        await lock.acquire(SID, namespace_id=NAMESPACE)
-        await lock.record_resume(SID)
-        await lock.record_resume(SID)
+        first = await lock.acquire(SID, namespace_id=NAMESPACE)
+        assert await lock.record_resume(SID, epoch=first, resume_count=0) is True
+        assert await lock.record_resume(SID, epoch=first, resume_count=0) is False
         advance_time(31.0)
         successor = await lock.acquire(SID, namespace_id=NAMESPACE)
+        assert await lock.record_resume(SID, epoch=first, resume_count=1) is False
+        assert await lock.record_resume(SID, epoch=successor, resume_count=1) is True
         advance_time(31.0)
-        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, 2)]
+        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, successor, 2)]
 
-        await lock.release(SID, epoch=successor)
-        await lock.acquire(SID, namespace_id=NAMESPACE)
-        advance_time(31.0)
-        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, 0)]
-
-    async def test_lock_running_drop_removes_the_entry_and_a_resume_is_not_recorded_without_one(
+    async def test_lock_running_parking_resets_the_resume_count(
         self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
     ) -> None:
-        await lock.acquire(SID, namespace_id=NAMESPACE)
-        await lock.drop_running(SID)
-        await lock.record_resume(SID)
+        epoch = await lock.acquire(SID, namespace_id=NAMESPACE)
+        await lock.record_resume(SID, epoch=epoch, resume_count=0)
+        await lock.release(SID, epoch=epoch, unindex=True)
+        again = await lock.acquire(SID, namespace_id=NAMESPACE)
         advance_time(31.0)
+        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, again, 0)]
+
+    async def test_lock_running_drop_removes_only_the_epoch_it_names(
+        self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
+    ) -> None:
+        epoch = await lock.acquire(SID, namespace_id=NAMESPACE)
+        await lock.drop_running(SID, epoch=Epoch(int(epoch) + 1))
+        advance_time(31.0)
+        assert [running.session_id for running in await lock.find_expired_running(now(), 10)] == [SID]
+        await lock.drop_running(SID, epoch=epoch)
         assert await lock.find_expired_running(now(), 10) == []
+        assert await lock.record_resume(SID, epoch=epoch, resume_count=0) is False
 
 
 class AuditSinkConformance:

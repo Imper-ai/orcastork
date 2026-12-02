@@ -8,9 +8,10 @@ session-completion flag is co-located with the epoch counter, so marking a sessi
 single compare-and-set against the live epoch — a fenced predecessor can never finalize.
 
 The lease operations also keep a running index: ``acquire`` enters the session scored by its lease
-expiry, ``renew`` moves the score, and ``release`` and ``mark_complete`` remove it, each in the same
-atomic step and only for the epoch that entered it, so a superseded run can never unindex its successor.
-An entry whose lease expired belongs to a run whose pod died; ``find_expired_running`` reads those.
+expiry, ``renew`` moves the score, and a parking ``release`` and ``mark_complete`` remove it, each in the
+same atomic step and only for the epoch that entered it, so a superseded run can never unindex its successor.
+Any other release frees the lease but keeps the entry, so a run that stopped without parking or completing is
+resumed. An entry whose lease expired belongs to such a run; ``find_expired_running`` reads those.
 """
 
 from __future__ import annotations
@@ -36,8 +37,11 @@ class SessionLock(Protocol):
         """Extend the lease TTL while held (epoch must be current), and move the index entry's expiry with it."""
         ...
 
-    async def release(self, session_id: SessionId, *, epoch: Epoch) -> None:
-        """Release the lock for reuse (epoch must be current), and unindex the session if ``epoch`` indexed it."""
+    async def release(self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False) -> None:
+        """Release the lock for reuse (epoch must be current).
+
+        With ``unindex`` (the run parked), also remove the session from the running index if ``epoch`` indexed it.
+        """
         ...
 
     async def current_epoch(self, session_id: SessionId) -> Epoch:
@@ -95,10 +99,10 @@ class SessionLock(Protocol):
         """Up to ``limit`` indexed sessions whose lease expired before ``before``, oldest expiry first."""
         ...
 
-    async def record_resume(self, session_id: SessionId) -> None:
-        """Count one more resume against the session's index entry, if it has one."""
+    async def record_resume(self, session_id: SessionId, *, epoch: Epoch, resume_count: int) -> bool:
+        """Count one more resume iff the entry still holds ``epoch`` and ``resume_count``; ``False`` otherwise."""
         ...
 
-    async def drop_running(self, session_id: SessionId) -> None:
-        """Remove the session from the running index, whichever epoch entered it."""
+    async def drop_running(self, session_id: SessionId, *, epoch: Epoch) -> None:
+        """Remove the session from the running index if ``epoch`` indexed it."""
         ...

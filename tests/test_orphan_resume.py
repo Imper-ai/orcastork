@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import random
-from datetime import timedelta
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
 from fakeredis.aioredis import FakeRedis
 
+from orcastork.adapters.memory import InMemorySessionLock
 from orcastork.adapters.redis import build_redis_runtime
 from orcastork.exceptions import StaleEpochError
 from orcastork.flow import FlowDefinition
-from orcastork.ids import NamespaceId, SessionId
+from orcastork.ids import Epoch, NamespaceId, Revision, SessionId
 from orcastork.manager import MaintenanceRunner, SessionOrchestrationManager
 from orcastork.orchestrator import OrchestratorResult, SessionStatus
+from orcastork.ports import RunningSession
 from orcastork.runtime import OrchestratorRuntime, build_in_memory_runtime
 
 from .doubles.clock import FakeClock
@@ -36,6 +40,44 @@ def _flow(**kwargs: Any) -> FlowDefinition:
 
 def _runner(manager: SessionOrchestrationManager, clock: FakeClock, flow: FlowDefinition) -> MaintenanceRunner:
     return MaintenanceRunner(manager, lambda _session_id: flow, clock=clock, rng=random.Random(7))
+
+
+class _StoreUnreachableError(ConnectionError):
+    pass
+
+
+class _RacingLock(InMemorySessionLock):
+    """A lock where something happens to each session between the sweep's index read and its checks."""
+
+    def __init__(self, clock: FakeClock, race: Callable[[InMemorySessionLock, SessionId], Awaitable[None]]) -> None:
+        super().__init__(clock)
+        self._race = race
+        self.recorded_resumes = 0
+
+    async def find_expired_running(self, before: datetime, limit: int) -> list[RunningSession]:
+        running = await super().find_expired_running(before, limit)
+        for session in running:
+            await self._race(self, session.session_id)
+        return running
+
+    async def record_resume(self, session_id: SessionId, *, epoch: Epoch, resume_count: int) -> bool:
+        self.recorded_resumes += 1
+        return await super().record_resume(session_id, epoch=epoch, resume_count=resume_count)
+
+
+def _fail_store_reads(runtime: OrchestratorRuntime, monkeypatch: pytest.MonkeyPatch, times: int | None) -> list[int]:
+    """Make the run's first store read raise ``times`` times (``None``: always); returns the failure count."""
+    failures = [0]
+    revision = runtime.store.revision
+
+    async def unreachable_revision(session_id: SessionId) -> Revision:
+        if times is None or failures[0] < times:
+            failures[0] += 1
+            raise _StoreUnreachableError('store unreachable')
+        return await revision(session_id)
+
+    monkeypatch.setattr(runtime.store, 'revision', unreachable_revision)
+    return failures
 
 
 async def _run_died_mid_run(runtime: OrchestratorRuntime) -> None:
@@ -148,9 +190,9 @@ async def test_a_superseded_run_cannot_unindex_the_new_owner(fake_clock: FakeClo
     superseded = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     await runtime.store.write(SID, [work_email()], epoch=superseded)
     fake_clock.advance(PAST_TTL_AND_GRACE)
-    # The new owner takes the session and its pod dies; the superseded run then stops.
+    # The new owner takes the session and its pod dies; the superseded run then parks.
     await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
-    await runtime.lock.release(SID, epoch=superseded)
+    await runtime.lock.release(SID, epoch=superseded, unindex=True)
     with pytest.raises(StaleEpochError):
         await runtime.lock.mark_complete(SID, epoch=superseded)
     fake_clock.advance(PAST_TTL_AND_GRACE)
@@ -159,3 +201,77 @@ async def test_a_superseded_run_cannot_unindex_the_new_owner(fake_clock: FakeClo
 
     assert resumed == 1
     assert await runtime.lock.is_complete(SID)
+
+
+async def test_a_run_that_raises_is_resumed_by_the_sweep(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    manager = SessionOrchestrationManager(runtime)
+    flow = _flow()
+    _fail_store_reads(runtime, monkeypatch, times=1)
+    with pytest.raises(_StoreUnreachableError):
+        await manager.start_session(session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()])
+    assert not await runtime.lock.is_held(SID)
+    fake_clock.advance(PAST_TTL_AND_GRACE)
+
+    await _runner(manager, fake_clock, flow).run_sweep_pass(fake_clock.now())
+
+    assert await runtime.lock.is_complete(SID)
+
+
+async def test_a_run_that_always_raises_is_marked_complete_after_max_resumes(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    manager = SessionOrchestrationManager(runtime)
+    flow = _flow()
+    failures = _fail_store_reads(runtime, monkeypatch, times=None)
+    with pytest.raises(_StoreUnreachableError):
+        await manager.start_session(session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()])
+
+    with capture_logs('ERROR') as records:
+        for _ in range(4):
+            fake_clock.advance(PAST_TTL_AND_GRACE)
+            await manager.resume_orphans(now=fake_clock.now(), limit=10, flow_for=lambda _session_id: flow)
+
+    assert failures == [4]
+    assert await runtime.lock.is_complete(SID)
+    assert await runtime.lock.find_expired_running(fake_clock.now() + timedelta(days=1), 10) == []
+    assert [record['message'] for record in records].count(
+        'Session lost its pod on every resume; marked complete without resuming it again'
+    ) == 1
+
+
+async def test_a_session_taken_after_the_index_read_is_left_to_its_owner(fake_clock: FakeClock) -> None:
+    async def another_pod_takes_it(lock: InMemorySessionLock, session_id: SessionId) -> None:
+        await lock.acquire(session_id, namespace_id=NAMESPACE)
+
+    lock = _RacingLock(fake_clock, another_pod_takes_it)
+    runtime = replace(build_in_memory_runtime(fake_clock), lock=lock)
+    manager = SessionOrchestrationManager(runtime)
+    await _run_died_mid_run(runtime)
+    fake_clock.advance(PAST_TTL_AND_GRACE)
+
+    resumed = await manager.resume_orphans(now=fake_clock.now(), limit=10, flow_for=lambda _session_id: _flow())
+
+    assert resumed == 0
+    assert lock.recorded_resumes == 0
+    assert await lock.current_epoch(SID) == 2
+
+
+async def test_a_session_completed_after_the_index_read_leaves_the_index(fake_clock: FakeClock) -> None:
+    async def its_owner_completes_it(lock: InMemorySessionLock, session_id: SessionId) -> None:
+        await lock.mark_complete(session_id, epoch=await lock.current_epoch(session_id))
+
+    lock = _RacingLock(fake_clock, its_owner_completes_it)
+    runtime = replace(build_in_memory_runtime(fake_clock), lock=lock)
+    manager = SessionOrchestrationManager(runtime)
+    await _run_died_mid_run(runtime)
+    fake_clock.advance(PAST_TTL_AND_GRACE)
+
+    resumed = await manager.resume_orphans(now=fake_clock.now(), limit=10, flow_for=lambda _session_id: _flow())
+
+    assert resumed == 0
+    assert lock.recorded_resumes == 0
+    assert await lock.find_expired_running(fake_clock.now(), 10) == []

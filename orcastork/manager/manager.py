@@ -547,11 +547,12 @@ class SessionOrchestrationManager:
         """Resume the sessions whose pod died mid-run: the sweep's backstop for a run no input will wake.
 
         Reads up to ``limit`` sessions from the lock's running index whose lease expired ``grace`` before
-        ``now``, oldest first. A completed session, or one with no state left, leaves the index; a held one is
-        left to its owner. A session already resumed ``max_resumes`` times is marked complete without a run,
-        which unindexes it, and logged at ERROR: the host sees it complete without having ended its path. Any
-        other is counted and resumed; parking or completing resets its count. Returns how many it resumed. A
-        failure is logged and the next session is tried.
+        ``now``, oldest first: runs whose pod died, or that stopped without parking or completing. A completed
+        session, or one with no state left, leaves the index; a held one is left to its owner. A session already
+        resumed ``max_resumes`` times is marked complete without a run, which unindexes it, and logged at ERROR:
+        the host sees it complete without having ended its path. Any other is counted against the entry as read
+        (a stale entry is skipped) and resumed; parking or completing resets its count. Returns how many it
+        resumed. A failure is logged and the next session is tried.
         """
         lock = self._runtime.lock
         resumed = 0
@@ -559,7 +560,7 @@ class SessionOrchestrationManager:
             session_id = orphan.session_id
             try:
                 if await lock.is_complete(session_id) or await lock.current_epoch(session_id) == _NEVER_MINTED_EPOCH:
-                    await lock.drop_running(session_id)
+                    await lock.drop_running(session_id, epoch=orphan.epoch)
                     continue
                 if await lock.is_held(session_id):
                     continue
@@ -572,7 +573,9 @@ class SessionOrchestrationManager:
                         resume_count=orphan.resume_count,
                     )
                     continue
-                await lock.record_resume(session_id)
+                if not await lock.record_resume(session_id, epoch=orphan.epoch, resume_count=orphan.resume_count):
+                    # Another sweep counted it first, or a newer run replaced the entry since it was read.
+                    continue
                 result = await self.resume(
                     session_id=session_id, namespace_id=orphan.namespace_id, flow=flow_for(session_id)
                 )

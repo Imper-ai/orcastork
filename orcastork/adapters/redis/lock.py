@@ -9,8 +9,8 @@ fakeredis time control in tests).
 The lease scripts keep the running index: ``running_sessions``, a sorted set scored by the lease's expiry
 in Unix milliseconds on the server's clock, the clock the ``PX`` lease itself expires on, and
 ``running_session``, which maps each session to ``<epoch>|<resume count>|<namespace>``. Acquire enters the
-session, keeping its resume count; renew moves its score; release and the completion mark remove it, only
-when the stored epoch is theirs. Neither key expires: an entry leaves on park or completion, or through
+session, keeping its resume count; renew moves its score; a parking release and the completion mark remove it,
+only when the stored epoch is theirs. Neither key expires: an entry leaves on park or completion, or through
 ``drop_running`` once its session completed or its state expired.
 """
 
@@ -79,13 +79,13 @@ redis.call('ZADD', KEYS[2], 'XX', lease_expiry(), ARGV[3])
 return 1
 """
 )
-# KEYS = lock, index, entries; ARGV = epoch, session_id. A lease that already lapsed still unindexes: no successor
-# acquired, or the stored epoch would be the successor's.
+# KEYS = lock, index, entries; ARGV = epoch, session_id, '1' to unindex (a park). A parked run whose lease already
+# lapsed still unindexes: no successor acquired, or the stored epoch would be the successor's.
 _RELEASE = (
     _UNINDEX
     + """
 if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
-unindex(KEYS[2], KEYS[3], ARGV[2], ARGV[1])
+if ARGV[3] == '1' then unindex(KEYS[2], KEYS[3], ARGV[2], ARGV[1]) end
 return 1
 """
 )
@@ -100,14 +100,24 @@ unindex(KEYS[3], KEYS[4], ARGV[2], ARGV[1])
 return 1
 """
 )
-# KEYS = entries; ARGV = session_id.
+# KEYS = entries; ARGV = session_id, epoch, resume count. Counts only against the entry the caller read, so a sweep
+# racing another, or reading an entry a newer run has since replaced, resumes nothing.
 _RECORD_RESUME = """
 local stored = redis.call('HGET', KEYS[1], ARGV[1])
 if not stored then return 0 end
 local epoch, resumes, namespace = string.match(stored, '^(%d+)|(%d+)|(.*)$')
+if epoch ~= ARGV[2] or resumes ~= ARGV[3] then return 0 end
 redis.call('HSET', KEYS[1], ARGV[1], epoch .. '|' .. (tonumber(resumes) + 1) .. '|' .. namespace)
 return 1
 """
+# KEYS = index, entries; ARGV = session_id, epoch.
+_DROP = (
+    _UNINDEX
+    + """
+unindex(KEYS[1], KEYS[2], ARGV[1], ARGV[2])
+return 1
+"""
+)
 
 
 class RedisSessionLock:
@@ -168,9 +178,16 @@ class RedisSessionLock:
         if not extended:
             raise StaleEpochError(f'epoch {epoch} does not hold the lock for session {session_id}')
 
-    async def release(self, session_id: SessionId, *, epoch: Epoch) -> None:
+    async def release(self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False) -> None:
         await self._redis.eval(
-            _RELEASE, 3, self._lock_key(session_id), _RUNNING_INDEX, _RUNNING_ENTRIES, str(int(epoch)), session_id
+            _RELEASE,
+            3,
+            self._lock_key(session_id),
+            _RUNNING_INDEX,
+            _RUNNING_ENTRIES,
+            str(int(epoch)),
+            session_id,
+            '1' if unindex else '0',
         )
 
     async def current_epoch(self, session_id: SessionId) -> Epoch:
@@ -222,15 +239,18 @@ class RedisSessionLock:
         # A member without an entry was unindexed after the range read; it is no longer running.
         for session_id, entry in zip(session_ids, entries, strict=True):
             if entry is not None:
-                _epoch, resume_count, namespace_id = entry.split('|', 2)
-                running.append(RunningSession(SessionId(session_id), NamespaceId(namespace_id), int(resume_count)))
+                epoch, resume_count, namespace_id = entry.split('|', 2)
+                running.append(
+                    RunningSession(
+                        SessionId(session_id), NamespaceId(namespace_id), Epoch(int(epoch)), int(resume_count)
+                    )
+                )
         return running
 
-    async def record_resume(self, session_id: SessionId) -> None:
-        await self._redis.eval(_RECORD_RESUME, 1, _RUNNING_ENTRIES, session_id)
+    async def record_resume(self, session_id: SessionId, *, epoch: Epoch, resume_count: int) -> bool:
+        return bool(
+            await self._redis.eval(_RECORD_RESUME, 1, _RUNNING_ENTRIES, session_id, str(int(epoch)), str(resume_count))
+        )
 
-    async def drop_running(self, session_id: SessionId) -> None:
-        async with self._redis.pipeline(transaction=True) as pipeline:
-            pipeline.zrem(_RUNNING_INDEX, session_id)
-            pipeline.hdel(_RUNNING_ENTRIES, session_id)
-            await pipeline.execute()
+    async def drop_running(self, session_id: SessionId, *, epoch: Epoch) -> None:
+        await self._redis.eval(_DROP, 2, _RUNNING_INDEX, _RUNNING_ENTRIES, session_id, str(int(epoch)))

@@ -83,11 +83,12 @@ class InMemorySessionLock:
         if entry is not None:
             entry.expires_at = self._lease_expiry()
 
-    async def release(self, session_id: SessionId, *, epoch: Epoch) -> None:
+    async def release(self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False) -> None:
         state = self._state(session_id)
         if state.lease is not None and state.lease.epoch == epoch:
             state.lease = None
-        self._unindex(session_id, epoch)
+        if unindex:
+            self._unindex(session_id, epoch)
 
     async def current_epoch(self, session_id: SessionId) -> Epoch:
         return Epoch(self._state(session_id).epoch_counter)
@@ -124,17 +125,20 @@ class InMemorySessionLock:
 
     async def find_expired_running(self, before: datetime, limit: int) -> list[RunningSession]:
         expired = sorted(
-            (entry.expires_at, session_id) for session_id, entry in self._running.items() if entry.expires_at < before
+            ((session_id, entry) for session_id, entry in self._running.items() if entry.expires_at < before),
+            key=lambda item: (item[1].expires_at, item[0]),
         )
         return [
-            RunningSession(session_id, self._running[session_id].namespace_id, self._running[session_id].resume_count)
-            for _, session_id in expired[: max(limit, 0)]
+            RunningSession(session_id, entry.namespace_id, Epoch(entry.epoch), entry.resume_count)
+            for session_id, entry in expired[: max(limit, 0)]
         ]
 
-    async def record_resume(self, session_id: SessionId) -> None:
+    async def record_resume(self, session_id: SessionId, *, epoch: Epoch, resume_count: int) -> bool:
         entry = self._running.get(session_id)
-        if entry is not None:
-            entry.resume_count += 1
+        if entry is None or entry.epoch != epoch or entry.resume_count != resume_count:
+            return False
+        entry.resume_count += 1
+        return True
 
-    async def drop_running(self, session_id: SessionId) -> None:
-        self._running.pop(session_id, None)
+    async def drop_running(self, session_id: SessionId, *, epoch: Epoch) -> None:
+        self._unindex(session_id, epoch)
