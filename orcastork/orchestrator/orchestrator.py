@@ -686,8 +686,8 @@ class Orchestrator:
                 capabilities = await self._refresh_capabilities(activator, view, epoch)
                 due_hooks = self._due_exhaustion_hooks()
                 if due_hooks:
-                    remaining = deadline - self._runtime.clock.monotonic()
                     for operator_id in due_hooks:
+                        remaining = deadline - self._runtime.clock.monotonic()
                         await self._run_exhaustion_hook(operator_id, epoch, view, capabilities, remaining)
                     continue  # the hooks' emissions are new data this pass's view predates
                 # Evaluated once per pass and shared with the plan on purpose: "may an interim
@@ -754,7 +754,15 @@ class Orchestrator:
                     await self._consume_batch(signals, epoch, breaker, retries, running)
                     continue
                 if plan.next_due_in is not None and (completion_satisfied or plan.volatile_window_armed):
-                    await self._runtime.clock.sleep(plan.next_due_in)  # fast-forward to the soonest rerun window
+                    # Fast-forward toward the soonest window, but never past a renewal or the deadline: a window
+                    # longer than the lease would otherwise let it lapse under a live owner.
+                    await self._runtime.clock.sleep(
+                        min(
+                            plan.next_due_in,
+                            self._renew_due_in(last_renew),
+                            deadline - self._runtime.clock.monotonic(),
+                        )
+                    )
                     continue
                 if completion_satisfied:
                     self._warn_if_stalled(plan)

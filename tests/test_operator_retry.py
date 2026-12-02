@@ -24,7 +24,7 @@ from orcastork.audit import AuditLogEntry, OperatorAuditInfo, OperatorOutcome
 from orcastork.datapoints import DataPointEmission
 from orcastork.exceptions import AggregatorDeadLetteredError, RetryLater, StaleEpochError
 from orcastork.flow import FlowDefinition
-from orcastork.ids import NamespaceId, OperatorId, SessionId
+from orcastork.ids import Epoch, NamespaceId, OperatorId, SessionId
 from orcastork.manager import MaintenanceRunner, SessionOrchestrationManager
 from orcastork.operators import Attempt, Operator, OperatorContext, OperatorPolicy
 from orcastork.orchestrator import Orchestrator, SessionStatus
@@ -1032,3 +1032,57 @@ async def test_success_resets_the_count(fake_clock: FakeClock) -> None:
         ).run()
 
     assert [attempt.number for attempt in attempts if attempt is not None] == [1, 2, 1]
+
+
+def _always_failing(retry: RetryPolicy) -> type[Operator]:
+    """Fails every run, and its exhaustion hook fails too."""
+
+    class _Failing(Operator):
+        operator_id = OperatorId('failing')
+        policy = OperatorPolicy(rerun_on_new_data=False, retry=retry)
+        depends_on = frozenset({EmailDataPoint})
+        produces = frozenset({RiskDataPoint})
+
+        async def run(self, ctx: OperatorContext) -> AsyncIterator[DataPointEmission]:  # noqa: ARG002
+            raise ValueError('persistent failure')
+            yield
+
+        async def on_exhausted(self, context: OperatorContext) -> AsyncIterator[DataPointEmission]:  # noqa: ARG002
+            raise ValueError('hook down')
+            yield
+
+    return _Failing
+
+
+@pytest.mark.parametrize(
+    'retry',
+    [
+        pytest.param(RetryPolicy(max_attempts=1, base_delay=45.0, jitter=0.0), id='owed-hook-backoff'),
+        pytest.param(RetryPolicy(max_attempts=3, base_delay=20.0, jitter=0.0), id='retry-backoff'),
+    ],
+)
+async def test_the_lease_is_renewed_across_a_window_longer_than_it(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch, retry: RetryPolicy
+) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    renewed_at: list[float] = []
+    renew = runtime.lock.renew
+
+    async def recording_renew(session_id: SessionId, *, epoch: Epoch) -> None:
+        renewed_at.append(fake_clock.monotonic())
+        await renew(session_id, epoch=epoch)
+
+    monkeypatch.setattr(runtime.lock, 'renew', recording_renew)
+    result = await Orchestrator(
+        session_id=SID,
+        namespace_id=NAMESPACE,
+        runtime=runtime,
+        operators=[_always_failing(retry)],
+        seed=[work_email()],
+        session_deadline=200.0,
+    ).run()
+
+    gaps = [later - earlier for earlier, later in zip([0.0, *renewed_at], renewed_at, strict=False)]
+    assert result.status is SessionStatus.COMPLETED  # stopped by the deadline, not fenced by a lapsed lease
+    assert fake_clock.monotonic() == 200.0
+    assert max(gaps) <= 10.0  # renewed on the default cadence through every long window

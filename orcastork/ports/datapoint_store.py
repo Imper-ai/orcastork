@@ -122,7 +122,7 @@ class DataPointStore(DataPointReader, Protocol):
         ...
 
     async def get_retry_state(self, session_id: SessionId, operator_id: OperatorId) -> RetryState | None:
-        """An operator's stored retry state, or ``None`` when it owes nothing."""
+        """An operator's stored retry state, or ``None`` when none was ever stored (the operator never failed)."""
         ...
 
     async def set_retry_state(
