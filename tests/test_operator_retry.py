@@ -30,7 +30,7 @@ from orcastork.operators import Attempt, Operator, OperatorContext, OperatorPoli
 from orcastork.orchestrator import Orchestrator, SessionStatus
 from orcastork.ports import EffectClaim, RetryState
 from orcastork.runtime import build_in_memory_runtime
-from orcastork.scheduling import RetryDue
+from orcastork.scheduling import RetryDue, RetryDueValue
 
 from .doubles.clock import FakeClock
 from .doubles.datapoints import EmailDataPoint, IpDataPoint, RiskDataPoint, ip, risk, work_email
@@ -41,6 +41,8 @@ SID = SessionId('retry-session')
 NAMESPACE = NamespaceId('retry-namespace')
 # A bound on how long a test waits for something the engine must do on its own; never a pacing sleep.
 _GUARD_SECONDS = 5.0
+# The state a success leaves after the first failure sequence: nothing owed, the generation kept.
+_CLEARED = RetryState(0, None, in_flight=False, is_exhausted=False, generation=1)
 
 
 async def _no_sleep(_delay: float) -> None:  # noqa: ARG001
@@ -413,7 +415,7 @@ async def test_a_timed_out_run_is_retried(fake_clock: FakeClock) -> None:
         (OperatorOutcome.SUCCEEDED, 2),
     ]
     assert len((await runtime.store.snapshot(SID)).of_type(RiskDataPoint)) == 1  # the recovering emission persisted
-    assert await runtime.store.get_retry_state(SID, OperatorId('timed')) is None  # the success cleared the count
+    assert await runtime.store.get_retry_state(SID, OperatorId('timed')) == _CLEARED  # the success cleared the count
 
 
 # --- dead-lettered aggregator that wrote durable output: resume must re-drive idempotently --
@@ -609,6 +611,18 @@ async def test_retry_later_counts_an_attempt_without_an_error_log(fake_clock: Fa
     assert own[0]['exception'] is None
 
 
+async def test_retry_later_with_no_retry_policy_warns(fake_clock: FakeClock) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    impatient = make_operator('impatient', depends_on={EmailDataPoint}, raise_error=RetryLater())
+    with capture_logs() as records:
+        await Orchestrator(
+            session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[impatient], seed=[work_email()]
+        ).run()
+
+    own = [record for record in records if record['extra'].get('operator_id') == OperatorId('impatient')]
+    assert [record['level'].name for record in own] == ['WARNING']  # no budget can honour the request
+
+
 async def test_a_retry_survives_a_park_and_a_resume_on_another_manager(fake_clock: FakeClock) -> None:
     runtime = build_in_memory_runtime(fake_clock)
     attempts: list[Attempt | None] = []
@@ -642,12 +656,44 @@ async def test_a_retry_survives_a_park_and_a_resume_on_another_manager(fake_cloc
     await _settle()
 
     assert parked.status is SessionStatus.PARKED
-    assert owed == RetryState(1, started_at + timedelta(seconds=60), in_flight=False, is_exhausted=False)
+    assert owed == RetryState(1, started_at + timedelta(seconds=60), in_flight=False, is_exhausted=False, generation=1)
     assert claimed == 1
     assert await runtime.lock.is_complete(SID)
     assert [attempt.number for attempt in attempts if attempt is not None] == [1, 2]  # the count continued
     assert run_times[1] - run_times[0] >= 60.0  # the relaunch waited out the backoff
-    assert await runtime.store.get_retry_state(SID, OperatorId('flaky')) is None
+    assert await runtime.timers.claim_due(fake_clock.now() + timedelta(days=1), 10, timedelta(seconds=30)) == []
+    assert await runtime.store.get_retry_state(SID, OperatorId('flaky')) == _CLEARED
+
+
+async def test_a_resume_that_dies_before_its_relaunch_leaves_the_timer_armed(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    operator = make_operator(
+        'flaky',
+        depends_on={EmailDataPoint},
+        raise_error=ValueError('transient blip'),
+        retry=RetryPolicy(max_attempts=3, base_delay=60.0, jitter=0.0),
+    )
+    flow = _parking_flow(operator, park_after=5.0)
+    await SessionOrchestrationManager(runtime).start_session(
+        session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()]
+    )
+    fake_clock.advance(60.0)
+    # A timer pass claims the due timer, appends its RetryDue and removes it.
+    (fired,) = await runtime.timers.claim_due(fake_clock.now(), 10, timedelta(seconds=30))
+    await runtime.inbox.append_if_exists(SID, fired.data_point, namespace_id=NAMESPACE)
+    await runtime.timers.remove(fired)
+
+    async def crash_on_ack(*args: Any, **kwargs: Any) -> None:  # noqa: ARG001  # stands in for any ack
+        raise _PodCrash
+
+    monkeypatch.setattr(runtime.inbox, 'ack', crash_on_ack)
+    with pytest.raises(_PodCrash):
+        await Orchestrator(session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[operator]).run()
+
+    rearmed = await runtime.timers.claim_due(fake_clock.now(), 10, timedelta(seconds=30))
+    assert [timer.key for timer in rearmed] == ['retry:flaky']  # the next timer pass still wakes the session
 
 
 async def test_on_exhausted_runs_once_and_its_emission_merges(fake_clock: FakeClock) -> None:
@@ -655,16 +701,21 @@ async def test_on_exhausted_runs_once_and_its_emission_merges(fake_clock: FakeCl
     hook_calls: list[int] = []
     operator = _exhausting_operator(hook_calls)
 
-    for _ in range(2):  # the second run resumes the session
-        result = await Orchestrator(
-            session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[operator], seed=[work_email()]
-        ).run()
-        assert result.status is SessionStatus.COMPLETED
+    first = await Orchestrator(
+        session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[operator], seed=[work_email()]
+    ).run()
+    # A crash after the mark committed but before the state was cleared leaves the budget stored as spent.
+    exhausted = RetryState(2, None, in_flight=False, is_exhausted=True, generation=1)
+    await runtime.store.set_retry_state(SID, OperatorId('exhausting'), exhausted, epoch=first.epoch)
+    resumed = await Orchestrator(
+        session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[operator], seed=[work_email()]
+    ).run()
 
-    assert hook_calls == [2]  # once, with the attempt that spent the budget
+    assert first.status is SessionStatus.COMPLETED and resumed.status is SessionStatus.COMPLETED
+    assert hook_calls == [2]  # once, with the attempt that spent the budget: the committed mark held the resume
     assert [risk.value for risk in (await runtime.store.snapshot(SID)).of_type(RiskDataPoint)] == [0.99]
-    assert await runtime.store.get_retry_state(SID, OperatorId('exhausting')) is None
-    assert await runtime.store.get_effect_state(SID, 'exhausted:exhausting') == 'committed'
+    assert await runtime.store.get_retry_state(SID, OperatorId('exhausting')) == _CLEARED
+    assert await runtime.store.get_effect_state(SID, 'exhausted:exhausting:1') == 'committed'
 
 
 class _PodCrash(BaseException):
@@ -696,11 +747,146 @@ async def test_a_crash_between_exhausted_and_the_hook_reruns_the_hook(
         session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[operator], seed=[work_email()]
     ).run()
 
-    assert stored == RetryState(2, relaunch_at=None, in_flight=False, is_exhausted=True)
+    assert stored == RetryState(2, relaunch_at=None, in_flight=False, is_exhausted=True, generation=1)
     assert result.status is SessionStatus.COMPLETED
     assert hook_calls == [2]
     assert [risk.value for risk in (await runtime.store.snapshot(SID)).of_type(RiskDataPoint)] == [0.99]
-    assert await runtime.store.get_retry_state(SID, OperatorId('exhausting')) is None
+    assert await runtime.store.get_retry_state(SID, OperatorId('exhausting')) == _CLEARED
+
+
+async def test_a_crash_after_the_hook_merged_but_before_its_mark_committed_reruns_it_once(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    hook_calls: list[int] = []
+    operator = _exhausting_operator(hook_calls)
+    commit_effect = runtime.store.commit_effect
+
+    async def crash_on_the_exhaustion_commit(session_id: SessionId, effect_key: str, **kwargs: Any) -> None:
+        if effect_key.startswith('exhausted:'):
+            raise _PodCrash
+        await commit_effect(session_id, effect_key, **kwargs)
+
+    monkeypatch.setattr(runtime.store, 'commit_effect', crash_on_the_exhaustion_commit)
+    with pytest.raises(_PodCrash):
+        await Orchestrator(
+            session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[operator], seed=[work_email()]
+        ).run()
+    monkeypatch.setattr(runtime.store, 'commit_effect', commit_effect)
+
+    await Orchestrator(
+        session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[operator], seed=[work_email()]
+    ).run()
+
+    assert hook_calls == [2, 2]  # the stale pending mark was reclaimed and the hook ran again, once
+    assert [risk.value for risk in (await runtime.store.snapshot(SID)).of_type(RiskDataPoint)] == [0.99]
+    assert await runtime.store.get_effect_state(SID, 'exhausted:exhausting:1') == 'committed'
+    assert await runtime.store.get_retry_state(SID, OperatorId('exhausting')) == _CLEARED
+
+
+async def test_each_spent_budget_calls_the_hook(fake_clock: FakeClock) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    hook_calls: list[int] = []
+
+    class _Failing(Operator):
+        operator_id = OperatorId('failing')
+        policy = OperatorPolicy(
+            rerun_on_new_data=True, debounce=timedelta(0), retry=RetryPolicy(max_attempts=1, base_delay=0.0)
+        )
+        depends_on = frozenset({IpDataPoint})
+        produces = frozenset({RiskDataPoint})
+
+        async def run(self, ctx: OperatorContext) -> AsyncIterator[DataPointEmission]:  # noqa: ARG002
+            raise ValueError('persistent failure')
+            yield
+
+        async def on_exhausted(self, context: OperatorContext) -> AsyncIterator[DataPointEmission]:  # noqa: ARG002
+            hook_calls.append(len(hook_calls) + 1)
+            yield RiskDataPoint.emit(0.9 + len(hook_calls) / 100)
+
+    for seed in (ip('203.0.113.1'), ip('203.0.113.2')):  # the second address starts a second sequence
+        await Orchestrator(
+            session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[_Failing], seed=[seed]
+        ).run()
+
+    assert hook_calls == [1, 2]
+    for generation in (1, 2):
+        assert await runtime.store.get_effect_state(SID, f'exhausted:failing:{generation}') == 'committed'
+
+
+async def test_a_hook_that_raises_is_retried_on_the_backoff_before_the_session_completes(
+    fake_clock: FakeClock,
+) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    hook_times: list[float] = []
+
+    class _Exhausting(Operator):
+        operator_id = OperatorId('exhausting')
+        policy = OperatorPolicy(rerun_on_new_data=False, retry=RetryPolicy(max_attempts=2, base_delay=3.0, jitter=0.0))
+        depends_on = frozenset({EmailDataPoint})
+        produces = frozenset({RiskDataPoint})
+
+        async def run(self, ctx: OperatorContext) -> AsyncIterator[DataPointEmission]:  # noqa: ARG002
+            raise ValueError('persistent failure')
+            yield
+
+        async def on_exhausted(self, context: OperatorContext) -> AsyncIterator[DataPointEmission]:  # noqa: ARG002
+            hook_times.append(fake_clock.monotonic())
+            if len(hook_times) == 1:
+                raise ValueError('hook blip')
+            yield RiskDataPoint.emit(0.99)
+
+    result = await Orchestrator(
+        session_id=SID, namespace_id=NAMESPACE, runtime=runtime, operators=[_Exhausting], seed=[work_email()]
+    ).run()
+
+    assert result.status is SessionStatus.COMPLETED
+    assert len(hook_times) == 2 and hook_times[1] - hook_times[0] >= 3.0  # called again on the backoff
+    assert [risk.value for risk in (await runtime.store.snapshot(SID)).of_type(RiskDataPoint)] == [0.99]
+    assert await runtime.store.get_retry_state(SID, OperatorId('exhausting')) == RetryState(
+        0, None, in_flight=False, is_exhausted=False, generation=1
+    )
+
+
+async def test_new_data_while_the_hook_is_owed_starts_no_fresh_sequence(fake_clock: FakeClock) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    events: list[str] = []
+    attempts: list[Attempt | None] = []
+
+    class _Flaky(Operator):
+        operator_id = OperatorId('flaky')
+        policy = OperatorPolicy(
+            rerun_on_new_data=True, debounce=timedelta(0), retry=RetryPolicy(max_attempts=1, base_delay=0.0)
+        )
+        depends_on = frozenset({IpDataPoint})
+        produces = frozenset({RiskDataPoint})
+
+        async def run(self, ctx: OperatorContext) -> AsyncIterator[DataPointEmission]:
+            events.append('run')
+            attempts.append(ctx.attempt)
+            if len(attempts) == 1:
+                raise ValueError('boom')
+            yield RiskDataPoint.emit(0.1)
+
+        async def on_exhausted(self, context: OperatorContext) -> AsyncIterator[DataPointEmission]:  # noqa: ARG002
+            events.append('hook')
+            if events.count('hook') == 1:
+                raise ValueError('hook blip')
+            yield RiskDataPoint.emit(0.99)
+
+    # Brings the new address that makes the flaky operator rerun-eligible while its hook is owed.
+    late = make_operator('late', depends_on={EmailDataPoint}, produces={IpDataPoint}, emits=[ip('203.0.113.2')])
+    result = await Orchestrator(
+        session_id=SID,
+        namespace_id=NAMESPACE,
+        runtime=runtime,
+        operators=[_Flaky, late],
+        seed=[ip('203.0.113.1'), work_email()],
+    ).run()
+
+    assert result.status is SessionStatus.COMPLETED
+    assert events == ['run', 'hook', 'hook', 'run']  # no run, and no fresh sequence, until the hook committed
+    assert attempts[1] == Attempt(1, is_last=True)
 
 
 async def test_a_run_whose_pod_died_spends_an_attempt(fake_clock: FakeClock) -> None:
@@ -737,7 +923,7 @@ async def test_a_run_whose_pod_died_spends_an_attempt(fake_clock: FakeClock) -> 
     assert taken_over.status is SessionStatus.COMPLETED
     assert attempts == [Attempt(1, is_last=False), Attempt(2, is_last=False)]  # the dead run counted as attempt 1
     assert taken_over.operator_runs[OperatorId('hanging')] == 1
-    assert await runtime.store.get_retry_state(SID, OperatorId('hanging')) is None
+    assert await runtime.store.get_retry_state(SID, OperatorId('hanging')) == _CLEARED
 
 
 async def test_a_run_its_own_orchestrator_stops_spends_no_attempt(fake_clock: FakeClock) -> None:
@@ -797,13 +983,17 @@ async def test_a_late_retry_due_after_an_in_memory_relaunch_runs_no_extra_attemp
     flow = _parking_flow(operator, park_after=30.0)
     manager = SessionOrchestrationManager(runtime)
     parked = await manager.start_session(session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()])
-
-    claimed = await _runner(manager, fake_clock, flow).run_timer_pass(fake_clock.now())
-    await _settle()
+    armed = await runtime.timers.claim_due(fake_clock.now() + timedelta(days=365), 10, timedelta(seconds=30))
+    # The timer a pass claimed just before the relaunch cancelled it delivers its RetryDue late.
+    late = RetryDue.emit(RetryDueValue(operator_id=OperatorId('flaky'), attempt=1)).finalize(
+        retrieved_by=OperatorId('flaky'), at=fake_clock.now()
+    )
+    redriven = await manager.deliver(session_id=SID, namespace_id=NAMESPACE, data_point=late, flow=flow)
 
     assert parked.status is SessionStatus.PARKED
-    assert claimed == 1  # the relaunch timer, due long before the park, fired late
-    assert len(attempts) == 2  # and relaunched nothing
+    assert armed == []  # the relaunch cancelled its timer
+    assert redriven is not None and redriven.status is SessionStatus.PARKED
+    assert len(attempts) == 2  # the late RetryDue relaunched nothing
     assert not (await runtime.store.snapshot(SID)).of_type(RetryDue)  # consumed, never merged as session data
     assert await runtime.inbox.pending_count(SID) == 0
 

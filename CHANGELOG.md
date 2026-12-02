@@ -95,10 +95,13 @@ no migration path.
   policy declares `retry`.
 - **`RetryLater`** (`orcastork.exceptions`): a run that raises it spends an attempt like a failure,
   logged at INFO rather than as an error.
-- **`Operator.on_exhausted(context)`**, called when the retry budget is spent; its emissions merge like
+- **`Operator.on_exhausted(context)`**, called once per spent retry budget; its emissions merge like
   a run's, and it yields nothing by default. The exhausted state is stored first, then the hook runs
-  under the effect mark `exhausted:{operator_id}`, and the state is cleared once the mark commits: the
-  hook runs once, or again after a crash, so its emission must be idempotent.
+  under the effect mark `exhausted:{operator_id}:{generation}` (`RetryState.generation` counts the
+  operator's failure sequences), and the state is cleared once the mark commits: the hook runs once, or
+  again after a crash, so its emission must be idempotent. Until it commits the operator neither runs
+  nor starts a fresh sequence, and gathering does not end; a hook that raises is called again on the
+  operator's retry backoff (at least 1 s apart), bounded by the session deadline.
 
 ### Fixed
 

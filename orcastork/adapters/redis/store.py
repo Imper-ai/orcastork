@@ -309,6 +309,7 @@ class RedisDataPointStore:
             relaunch_at=None if relaunch_at is None else datetime.fromisoformat(relaunch_at),
             in_flight=stored['in_flight'],
             is_exhausted=stored['is_exhausted'],
+            generation=stored['generation'],
         )
 
     async def set_retry_state(

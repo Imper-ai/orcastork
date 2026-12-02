@@ -58,6 +58,8 @@ class RetryState:
     relaunch_at: datetime | None  # when the owed relaunch is due; None when none is owed
     in_flight: bool  # a run started and has not finished; a later lease holder counts it as failed
     is_exhausted: bool  # the budget is spent and the exhaustion hook has not yet committed
+    # Which failure sequence this is, kept across clears: each spent budget's hook gets a mark of its own.
+    generation: int = 0
 
 
 class DataPointReader(Protocol):

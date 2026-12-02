@@ -334,7 +334,7 @@ class StoreConformance:
         assert len((await store.snapshot(SID)).all()) == 0  # the fenced write left nothing
 
     async def test_store_28_retry_state_roundtrips_and_none_deletes_it(self, store: DataPointStore) -> None:
-        owed = RetryState(2, relaunch_at=T1, in_flight=False, is_exhausted=False)
+        owed = RetryState(2, relaunch_at=T1, in_flight=False, is_exhausted=False, generation=3)
         assert await store.get_retry_state(SID, OP) is None
         await store.set_retry_state(SID, OP, owed, epoch=Epoch(1))
         assert await store.get_retry_state(SID, OP) == owed

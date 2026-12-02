@@ -520,7 +520,8 @@ What you get on the `ctx` (`OperatorContext`):
   `park_after` parks the session), and a run whose pod died spends an attempt. A run reads
   `ctx.attempt` (`number`, `is_last`); raising `RetryLater` spends an attempt like a failure,
   logged at INFO; `max_delay` caps the backoff. When the budget is spent, `on_exhausted(ctx)`
-  emits the operator's terminal outcome. It runs once, or again after a crash, so its
+  emits the operator's terminal outcome, once per spent budget; a hook that raises is called
+  again on the backoff, and the operator stays blocked until it succeeds. It runs once, or again after a crash, so its
   emission must be idempotent.
 
 ### 4. Using a capability from an operator
