@@ -22,6 +22,8 @@ from .manager import SessionOrchestrationManager
 SweepHook = Callable[[datetime], Awaitable[None]]
 
 _SWEEP_PASS = 'sweep'
+# Shorter than a pod's shortest wait (0.9 of the interval), so a pod never finds its own token still held.
+_TOKEN_SHARE_OF_INTERVAL = 0.8
 
 
 class MaintenanceRunner:
@@ -72,12 +74,14 @@ class MaintenanceRunner:
         while True:
             succeeded = await self._sweep(self._clock.now())
             backoff = 0.0 if succeeded else self._failure_backoff.total_seconds()
-            await self._clock.sleep(self._rng.uniform(0.5, 1.5) * interval + backoff)
+            await self._clock.sleep(self._rng.uniform(0.9, 1.1) * interval + backoff)
 
     async def _sweep(self, now: datetime) -> bool:
         """Run the pass if this pod takes the token; ``False`` when any step failed."""
         try:
-            if not await self._manager._runtime.lock.try_take_pass(_SWEEP_PASS, self._sweep_interval):
+            if not await self._manager.runtime.lock.try_take_pass(
+                _SWEEP_PASS, self._sweep_interval * _TOKEN_SHARE_OF_INTERVAL
+            ):
                 logger.debug('Sweep pass skipped: another pod holds this interval')
                 return True
         except Exception:

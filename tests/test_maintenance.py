@@ -104,6 +104,27 @@ async def test_a_hook_past_its_timeout_is_cancelled(fake_clock: FakeClock) -> No
     assert isinstance(records[0]['exception'].value, TimeoutError)
 
 
+async def test_a_single_runner_runs_a_pass_on_each_wait(fake_clock: FakeClock) -> None:
+    manager = SessionOrchestrationManager(build_in_memory_runtime(fake_clock))
+    pass_times: list[datetime] = []
+    third_pass = asyncio.Event()
+
+    async def hook(now: datetime) -> None:
+        pass_times.append(now)
+        if len(pass_times) == 3:
+            third_pass.set()
+
+    runner = _runner(manager, fake_clock, _flow(), sweep_interval=INTERVAL, sweep_hook=hook)
+    runner.start()
+    async with asyncio.timeout(5):
+        await third_pass.wait()
+    await runner.stop()
+
+    # A skipped pass would leave a gap of two waits, at least 1.8 intervals.
+    gaps = [later - earlier for earlier, later in zip(pass_times, pass_times[1:], strict=False)]
+    assert all(INTERVAL * 0.9 <= gap <= INTERVAL * 1.1 for gap in gaps)
+
+
 async def test_two_runners_run_one_sweep_pass_per_interval(
     redis_server: TimeControlledServer, fake_clock: FakeClock
 ) -> None:
