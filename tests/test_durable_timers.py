@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import ExitStack
 from datetime import datetime, timedelta
 from typing import Any
@@ -17,7 +17,7 @@ from orcastork.datapoints import DataPointEmission
 from orcastork.flow import FlowDefinition
 from orcastork.ids import NamespaceId, OperatorId, SessionId
 from orcastork.manager import MaintenanceRunner, SessionOrchestrationManager
-from orcastork.operators import Operator, OperatorContext, OperatorPolicy
+from orcastork.operators import DEFAULT_TIMER_GRACE, Operator, OperatorContext, OperatorPolicy
 from orcastork.orchestrator import SessionStatus
 from orcastork.ports.timer_store import DueTimer
 from orcastork.runtime import OrchestratorRuntime, build_in_memory_runtime
@@ -29,6 +29,7 @@ from .doubles.datapoints import (
     IpDataPoint,
     RiskDataPoint,
     chat_answer,
+    ip,
     work_email,
 )
 from .doubles.operators import make_operator
@@ -63,13 +64,15 @@ def _parking_flow(*operators: type[Operator]) -> FlowDefinition:
     )
 
 
-def _arming_operator(due_at: datetime) -> type[Operator]:
+def _arming_operator(due_at: datetime, runs: list[int] | None = None) -> type[Operator]:
     class _Arming(Operator):
         policy = OperatorPolicy(rerun_on_new_data=False)
         depends_on = frozenset({EmailDataPoint})
         produces = frozenset({IpDataPoint})
 
         async def run(self, ctx: OperatorContext) -> AsyncIterator[DataPointEmission]:
+            if runs is not None:
+                runs.append(ctx.epoch)
             await ctx.arm_timer('nudge', due_at, chat_answer('late'))
             yield IpDataPoint.emit('203.0.113.7')
 
@@ -161,8 +164,9 @@ async def test_a_timer_armed_past_the_session_ttl_still_fires(
     runtime = build_redis_runtime(redis_client, state_ttl_ms=state_ttl // timedelta(milliseconds=1), clock=fake_clock)
     manager = SessionOrchestrationManager(runtime)
     due_in = state_ttl * 10
-    # The arming operator writes the session's state after it arms, which slides its keys' TTLs again.
-    flow = _parking_flow(_arming_operator(fake_clock.now() + due_in), _scorer())
+    arming_runs: list[int] = []
+    # After it arms, the run creates keys (its watermark) and writes the state again.
+    flow = _parking_flow(_arming_operator(fake_clock.now() + due_in, arming_runs), _scorer())
     parked = await manager.start_session(session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()])
 
     redis_server.advance(due_in.total_seconds())
@@ -174,6 +178,56 @@ async def test_a_timer_armed_past_the_session_ttl_still_fires(
     assert claimed == 1
     assert await runtime.lock.is_complete(SID)
     assert await _values(runtime) >= {work_email().value, '203.0.113.7', 'late'}
+    assert arming_runs == [1]
+    assert await _armed(runtime, fake_clock.now()) == []
+
+
+async def test_keys_created_or_reset_after_an_arm_keep_its_extension(
+    redis_client: FakeRedis, fake_clock: FakeClock
+) -> None:
+    state_ttl = timedelta(minutes=1)
+    runtime = build_redis_runtime(redis_client, state_ttl_ms=state_ttl // timedelta(milliseconds=1), clock=fake_clock)
+    manager = SessionOrchestrationManager(runtime)
+    due_in = state_ttl * 10
+    flow = _parking_flow(_arming_operator(fake_clock.now() + due_in), _scorer())
+    await manager.start_session(session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()])
+    # Resumed at epoch 2, which resets the store's and the inbox's epoch keys.
+    resumed = await manager.deliver(session_id=SID, namespace_id=NAMESPACE, data_point=ip(), flow=flow)
+
+    assert resumed is not None and resumed.status is SessionStatus.PARKED and resumed.epoch == 2
+    for key in (f'wm:{SID}', f'epoch:{SID}', f'inbox_epoch:{SID}', f'timers:{SID}'):
+        assert await redis_client.pttl(key) > due_in // timedelta(milliseconds=1), key
+
+
+async def test_the_timer_hash_outlives_its_due_time_by_the_grace_when_the_state_ttl_is_shorter(
+    redis_client: FakeRedis, fake_clock: FakeClock
+) -> None:
+    state_ttl = timedelta(minutes=1)
+    runtime = build_redis_runtime(redis_client, state_ttl_ms=state_ttl // timedelta(milliseconds=1), clock=fake_clock)
+    due_in = timedelta(minutes=5)
+
+    await _arm(SessionOrchestrationManager(runtime), SID, fake_clock.now() + due_in)
+
+    assert await redis_client.pttl(f'timers:{SID}') >= (due_in + DEFAULT_TIMER_GRACE) // timedelta(milliseconds=1)
+
+
+async def test_a_timer_of_a_session_whose_inbox_expired_is_dropped_without_recreating_it(
+    redis_client: FakeRedis, fake_clock: FakeClock
+) -> None:
+    runtime = build_redis_runtime(redis_client, clock=fake_clock)
+    manager = SessionOrchestrationManager(runtime)
+    flow = _parking_flow()
+    await manager.start_session(session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()])
+    await _arm(manager, SID, fake_clock.now())
+    await redis_client.delete(f'inbox:{SID}')
+
+    claimed = await _runner(manager, fake_clock, flow).run_timer_pass(fake_clock.now())
+    await _settle()
+
+    assert claimed == 1
+    assert not await redis_client.exists(f'inbox:{SID}')
+    assert await runtime.inbox.find_pending(10) == ()
+    assert await _armed(runtime, fake_clock.now()) == []
 
 
 async def test_a_session_completed_after_arming_stays_complete_until_its_timer_fires(
@@ -208,13 +262,18 @@ async def test_two_runners_deliver_a_due_timer_once(redis_server: TimeControlled
         await _arm(managers[0], SID, fake_clock.now())
         with ExitStack() as stack:
             for runtime in runtimes:
-                original = runtime.inbox.append
+                original = runtime.inbox.append_if_exists
 
-                async def counting(session_id: SessionId, *args: Any, _original: Any = original, **kwargs: Any) -> str:
+                async def counting(
+                    session_id: SessionId,
+                    *args: Any,
+                    _original: Callable[..., Awaitable[str | None]] = original,
+                    **kwargs: Any,
+                ) -> str | None:
                     appended.append(session_id)
-                    return str(await _original(session_id, *args, **kwargs))
+                    return await _original(session_id, *args, **kwargs)
 
-                stack.enter_context(patch.object(runtime.inbox, 'append', counting))
+                stack.enter_context(patch.object(runtime.inbox, 'append_if_exists', counting))
 
             claimed = await asyncio.gather(
                 *(_runner(manager, fake_clock, flow).run_timer_pass(fake_clock.now()) for manager in managers)

@@ -35,13 +35,9 @@ _RELEASE = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL
 _RENEW = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end\nreturn 0"
 # KEYS[1]=mint key, KEYS[2]=complete key, ARGV[1]=epoch. Compare against the live epoch and set the
 # completion flag in one atomic script — a writer below the current epoch (a fenced predecessor) loses.
-# The flag takes the counter's expiry: a counter an armed timer extended would otherwise outlive the
-# flag, and the timer would then find a started session that is not complete, and resume it.
 _COMPLETE = (
     "if tonumber(redis.call('GET', KEYS[1]) or '0') > tonumber(ARGV[1]) then return 0 end\n"
-    "redis.call('SET', KEYS[2], '1')\n"
-    "local ttl = redis.call('PTTL', KEYS[1])\n"
-    "if ttl > 0 then redis.call('PEXPIRE', KEYS[2], ttl) end\nreturn 1"
+    "redis.call('SET', KEYS[2], '1')\nreturn 1"
 )
 
 
@@ -85,7 +81,7 @@ class RedisSessionLock:
         )
         if epoch == 0:
             raise LockHeldError(f'session {session_id} is already locked')
-        await slide_ttl(self._redis, self._state_ttl_ms, self._mint_key(session_id))
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, self._mint_key(session_id))
         return Epoch(epoch)
 
     async def renew(self, session_id: SessionId, *, epoch: Epoch) -> None:
@@ -108,14 +104,16 @@ class RedisSessionLock:
         )
         if not marked:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
-        await slide_ttl(self._redis, self._state_ttl_ms, self._mint_key(session_id), self._complete_key(session_id))
+        await slide_ttl(
+            self._redis, self._state_ttl_ms, session_id, self._mint_key(session_id), self._complete_key(session_id)
+        )
 
     async def is_complete(self, session_id: SessionId) -> bool:
         return bool(await self._redis.exists(self._complete_key(session_id)))
 
     async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:
         await extend_ttl_until(
-            self._redis, self._clock, until, self._mint_key(session_id), self._complete_key(session_id)
+            self._redis, self._clock, until, session_id, self._mint_key(session_id), self._complete_key(session_id)
         )
 
     async def clear_complete(self, session_id: SessionId) -> None:

@@ -82,6 +82,13 @@ class InMemoryInbox:
         payload = orjson.dumps(data_point.model_dump(mode='json')).decode()
         return await self.append_serialized(session_id, payload, namespace_id=namespace_id)
 
+    async def append_if_exists(
+        self, session_id: SessionId, data_point: BaseDataPoint[Any], *, namespace_id: NamespaceId
+    ) -> str | None:
+        if session_id not in self._sessions:
+            return None
+        return await self.append(session_id, data_point, namespace_id=namespace_id)
+
     async def append_serialized(
         self, session_id: SessionId, payload: str, *, namespace_id: NamespaceId | None = None
     ) -> str:

@@ -36,9 +36,11 @@ no migration path.
 - The completion tail's per-step log is DEBUG, no longer INFO.
 - **Breaking: `OperatorContext` takes a `timers` field** (the session's bound `SessionTimers`). Code that
   builds a context itself, such as a unit test, passes one.
-- **Redis TTL refreshes never shorten a key's expiry**, so an armed timer's extension survives the
-  session's own writes. They use `PEXPIRE ... NX` and `GT`, which need Redis 7.0 or later. The Redis
-  store, inbox and lock take the runtime's `clock`, to turn a timer's due time into a TTL.
+- **Redis TTL refreshes never shorten a key's expiry, and honour a per-session floor** (`keep:{session}`),
+  which arming a timer raises past its due time. Keys the session creates or resets after the arm
+  outlive the timer too. They use `PEXPIRE ... NX` and `GT`, which need Redis 7.0 or later. The Redis
+  store, inbox and lock take the runtime's `clock`, to turn a timer's due time into a TTL. A timer that
+  fires after `session_deadline` wakes a session with no budget left, so size the deadline to the timers.
 
 ### Added
 
@@ -70,7 +72,8 @@ no migration path.
   timer of a completed session, or one with no state left, is dropped, never recreating it. New:
   the `TimerStore` port and `DueTimer` (`orcastork.ports`), `InMemoryTimerStore`, `RedisTimerStore`
   (wired by both runtime builders), `OrchestratorRuntime.timers`, `extend_ttl` on the `DataPointStore`,
-  `Inbox` and `SessionLock` ports, `SessionTimers` and `InvalidTimerError`.
+  `Inbox` and `SessionLock` ports, `Inbox.append_if_exists` (an append that never recreates an expired
+  inbox, used for timer delivery), `SessionTimers` and `InvalidTimerError`.
 
 ### Fixed
 

@@ -22,12 +22,13 @@ from orcastork.adapters.redis import (
     RedisRateLimiter,
     RedisSessionLock,
     RedisStreamsInbox,
+    RedisTimerStore,
     build_redis_runtime,
 )
 from orcastork.exceptions import StaleEpochError
 from orcastork.ids import Epoch, NamespaceId, OperatorId, Revision, SessionId
 from orcastork.orchestrator import Orchestrator, SessionStatus
-from orcastork.ports import CooldownGate, DataPointStore, Inbox, InboxEntry, SessionLock
+from orcastork.ports import CooldownGate, DataPointStore, DueTimer, Inbox, InboxEntry, SessionLock
 
 from ..doubles.clock import FakeClock
 from ..doubles.conformance import (
@@ -499,3 +500,25 @@ async def test_rz_31_a_stored_data_point_of_an_unknown_type_is_skipped(redis_cli
     # A write never touches the unknown field.
     await store.write(RZ, [personal_email('b@e.example')], epoch=Epoch(1))
     assert await raw.hget(f'dp:{RZ}', 'type_from_a_newer_deploy\x00x') == NEWER_DEPLOY_PAYLOAD
+
+
+async def test_rz_an_undecodable_timer_is_skipped_and_the_rest_of_its_batch_is_delivered(
+    redis_client: FakeRedis, fake_clock: FakeClock
+) -> None:
+    raw: Any = redis_client  # redis-py types its commands as a sync/async union
+    timers = RedisTimerStore(redis_client, clock=fake_clock)
+    healthy = DueTimer(RZ_OTHER, RZ_NAMESPACE, 'healthy', T0, chat_answer('due'))
+    await timers.arm(DueTimer(RZ, RZ_NAMESPACE, 'broken', T0, chat_answer('due')), epoch=None)
+    await timers.arm(healthy, epoch=None)
+    due_ms = int(T0.timestamp() * 1000)
+    # A known type whose body fails validation: not an unknown type, so only a broad catch isolates it.
+    broken_body = '{"namespace_id": "rz-namespace", "data_point": "{\\"type\\": \\"chat_answer\\"}"}'
+    await raw.hset(f'timers:{RZ}', 'broken', f'{due_ms}|{broken_body}')
+
+    with capture_logs('ERROR') as records:
+        claimed = await timers.claim_due(T0, 10, timedelta(seconds=30))
+
+    assert claimed == [healthy]
+    assert [record['message'] for record in records] == ['Skipped a due timer that could not be decoded']
+    # Left claimed, so it comes back once the claim lapses.
+    assert await raw.zscore('timers_due', f'{RZ}|broken') is not None

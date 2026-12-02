@@ -230,6 +230,7 @@ class RedisDataPointStore:
         await slide_ttl(
             self._redis,
             self._state_ttl_ms,
+            session_id,
             epoch_key,
             rev_key,
             dp_key,
@@ -289,7 +290,7 @@ class RedisDataPointStore:
         )
         if int(result) == -1:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
-        await slide_ttl(self._redis, self._state_ttl_ms, epoch_key, f'wm:{session_id}')
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, epoch_key, f'wm:{session_id}')
 
     async def claim_effect(
         self, session_id: SessionId, effect_key: str, *, epoch: Epoch, reclaim_stale: bool
@@ -319,7 +320,7 @@ class RedisDataPointStore:
         )
         if int(result) == -1:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
-        await slide_ttl(self._redis, self._state_ttl_ms, epoch_key, f'fx:{session_id}')
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, epoch_key, f'fx:{session_id}')
         return int(result)
 
     async def get_session_deadline(self, session_id: SessionId) -> datetime | None:
@@ -339,7 +340,7 @@ class RedisDataPointStore:
         )
         if int(result) == -1:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
-        await slide_ttl(self._redis, self._state_ttl_ms, epoch_key, f'meta:{session_id}')
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, epoch_key, f'meta:{session_id}')
 
     async def get_flow_fingerprint(self, session_id: SessionId) -> str | None:
         raw = await self._redis.hget(f'meta:{session_id}', 'flow_fingerprint')
@@ -358,13 +359,14 @@ class RedisDataPointStore:
         )
         if int(result) == -1:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
-        await slide_ttl(self._redis, self._state_ttl_ms, epoch_key, f'meta:{session_id}')
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, epoch_key, f'meta:{session_id}')
 
     async def extend_ttl(self, session_id: SessionId, until: datetime) -> None:
         await extend_ttl_until(
             self._redis,
             self._clock,
             until,
+            session_id,
             *self._keys(session_id),
             f'wm:{session_id}',
             f'fx:{session_id}',

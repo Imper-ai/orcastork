@@ -581,6 +581,21 @@ class InboxConformance:
         assert await inbox.find_pending(10) == ()
         assert await inbox.pending_count(SID) == 1
 
+    async def test_inbox_27_append_if_exists_never_creates_an_inbox(self, inbox: Inbox) -> None:
+        assert await inbox.append_if_exists(SID, work_email('a@e.example'), namespace_id=NAMESPACE) is None
+
+        assert await inbox.find_pending(10) == ()
+        assert await inbox.pending_count(SID) == 0
+
+    async def test_inbox_28_append_if_exists_appends_to_an_existing_inbox(self, inbox: Inbox) -> None:
+        await inbox.append(SID, work_email('a@e.example'))
+
+        entry_id = await inbox.append_if_exists(SID, work_email('b@e.example'), namespace_id=NAMESPACE)
+
+        assert entry_id is not None
+        assert await inbox.find_pending(10) == (PendingSession(SID, NAMESPACE),)
+        assert await inbox.pending_count(SID) == 2
+
 
 class CooldownGateConformance:
     """Contract for ``CooldownGate`` adapters: atomic check-and-arm, durable per-key expiry."""

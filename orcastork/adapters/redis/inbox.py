@@ -57,9 +57,15 @@ _PENDING_ORDER = 'inbox_pending_order'
 # Append and index atomically, so an indexed session always has the entry that put it there. The index score is a
 # global append counter, so sessions order by when they became pending, across streams and within one millisecond.
 # KEYS = stream, index, namespaces, order counter; ARGV = payload, session_id, namespace_id ('' appends without
-# indexing).
+# indexing), '1' to append only to a stream that exists (returning nil, and indexing nothing, when it does not).
 _APPEND_SCRIPT = """
-local entry_id = redis.call('XADD', KEYS[1], '*', 'data', ARGV[1])
+local entry_id
+if ARGV[4] == '1' then
+  entry_id = redis.call('XADD', KEYS[1], 'NOMKSTREAM', '*', 'data', ARGV[1])
+  if not entry_id then return false end
+else
+  entry_id = redis.call('XADD', KEYS[1], '*', 'data', ARGV[1])
+end
 if ARGV[3] ~= '' and redis.call('ZSCORE', KEYS[2], ARGV[2]) == false then
   redis.call('ZADD', KEYS[2], redis.call('INCR', KEYS[4]), ARGV[2])
   redis.call('HSET', KEYS[3], ARGV[2], ARGV[3])
@@ -136,7 +142,7 @@ class RedisStreamsInbox:
                 raise
             return
         # Creating the group can create the stream itself; it must expire with the session from then on.
-        await slide_ttl(self._redis, self._state_ttl_ms, self._stream(session_id))
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, self._stream(session_id))
 
     @staticmethod
     def _wakeup_channel(session_id: SessionId) -> str:
@@ -153,6 +159,22 @@ class RedisStreamsInbox:
     async def append(
         self, session_id: SessionId, data_point: BaseDataPoint[Any], *, namespace_id: NamespaceId | None = None
     ) -> str:
+        return str(await self._append(session_id, data_point, namespace_id, only_existing=False))
+
+    async def append_if_exists(
+        self, session_id: SessionId, data_point: BaseDataPoint[Any], *, namespace_id: NamespaceId
+    ) -> str | None:
+        entry_id = await self._append(session_id, data_point, namespace_id, only_existing=True)
+        return None if entry_id is None else str(entry_id)
+
+    async def _append(
+        self,
+        session_id: SessionId,
+        data_point: BaseDataPoint[Any],
+        namespace_id: NamespaceId | None,
+        *,
+        only_existing: bool,
+    ) -> str | None:
         payload = encode_data_point(data_point)
         entry_id = await self._redis.eval(
             _APPEND_SCRIPT,
@@ -164,10 +186,13 @@ class RedisStreamsInbox:
             payload,
             session_id,
             namespace_id or '',
+            '1' if only_existing else '0',
         )
+        if entry_id is None:
+            return None
         # Publish after the XADD: a waiter woken by this nudge must find the entry pending.
         await self._redis.publish(self._wakeup_channel(session_id), '1')
-        await slide_ttl(self._redis, self._state_ttl_ms, self._stream(session_id))
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, self._stream(session_id))
         return str(entry_id)
 
     def _to_entry(self, entry_id: str, fields: dict[str, str], delivery_count: int) -> DeliveredInboxEntry:
@@ -233,7 +258,9 @@ class RedisStreamsInbox:
         )
         if int(result) == -1:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
-        await slide_ttl(self._redis, self._state_ttl_ms, self._stream(session_id), self._epoch_key(session_id))
+        await slide_ttl(
+            self._redis, self._state_ttl_ms, session_id, self._stream(session_id), self._epoch_key(session_id)
+        )
 
     async def quarantine(self, session_id: SessionId, entry_id: str, *, reason: str, epoch: Epoch) -> None:
         # The group must exist for XPENDING/XACK: a quarantine racing ahead of any delivery
@@ -270,6 +297,7 @@ class RedisStreamsInbox:
         await slide_ttl(
             self._redis,
             self._state_ttl_ms,
+            session_id,
             self._stream(session_id),
             self._epoch_key(session_id),
             self._quarantine_key(session_id),
@@ -318,6 +346,7 @@ class RedisStreamsInbox:
             self._redis,
             self._clock,
             until,
+            session_id,
             self._stream(session_id),
             self._epoch_key(session_id),
             self._quarantine_key(session_id),

@@ -42,6 +42,15 @@ class Inbox(Protocol):
         """
         ...
 
+    async def append_if_exists(
+        self, session_id: SessionId, data_point: BaseDataPoint[Any], *, namespace_id: NamespaceId
+    ) -> str | None:
+        """Like ``append``, but only to an inbox that exists; ``None``, with nothing written, when it does not.
+
+        A delivery that must never recreate an expired session appends through this.
+        """
+        ...
+
     async def consume(
         self, session_id: SessionId, *, max_entries: int | None = None
     ) -> tuple[DeliveredInboxEntry, ...]:

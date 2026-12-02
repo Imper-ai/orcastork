@@ -594,7 +594,13 @@ class SessionOrchestrationManager:
             await self._runtime.timers.remove(timer)
             return
         flow = flow_for(session_id)
-        await self.append_input(session_id=session_id, namespace_id=timer.namespace_id, data_point=timer.data_point)
+        appended = await self._runtime.inbox.append_if_exists(
+            session_id, timer.data_point, namespace_id=timer.namespace_id
+        )
+        if appended is None:
+            logger.debug('Dropped a due timer of a session whose inbox expired', session_id=session_id)
+            await self._runtime.timers.remove(timer)
+            return
         task = asyncio.create_task(self._drive_after_timer(timer, flow))
         self._drive_tasks.add(task)
         task.add_done_callback(self._drive_tasks.discard)

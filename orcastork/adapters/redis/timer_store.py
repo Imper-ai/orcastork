@@ -4,8 +4,9 @@
 each next becomes claimable: its due time, moved past a claim's TTL once claimed, so a session id cannot
 contain ``|``. ``timers:{session}`` maps each key to ``<due ms>|<timer JSON>``; the prefix lets ``remove``
 tell a re-armed timer from the claimed one without decoding it. The DataPoint inside travels in the
-inbox's wire form. The hash expires with the session's state, one state TTL past its latest due time; the
-due index never expires, and a member whose hash entry is gone is dropped when it is next claimed.
+inbox's wire form. The hash lives at least one state TTL past its latest due time, and at least as long as
+the session's TTL floor, which arming through the manager or a context raises to the timer's grace past it.
+The due index never expires, and a member whose hash entry is gone is dropped when it is next claimed.
 """
 
 from __future__ import annotations
@@ -24,14 +25,14 @@ from ...ids import Epoch, NamespaceId, SessionId
 from ...ports.timer_store import DueTimer
 from .inbox import encode_data_point
 from .store import epoch_key
-from .ttl import DEFAULT_STATE_TTL_MS
+from .ttl import DEFAULT_STATE_TTL_MS, slide_ttl, ttl_floor_key
 
 _DUE_INDEX = 'timers_due'
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 # Fenced exactly like the store's guarded writes; an empty epoch is the host's unfenced arm. The hash keeps
-# the longest expiry any arm asked for. KEYS = epoch, hash, due index; ARGV = epoch ('' unfenced), key,
-# member, due ms, value, hash TTL ms.
+# the longest expiry any arm asked for, and never less than the session's TTL floor. KEYS = epoch, hash, due
+# index, TTL floor; ARGV = epoch ('' unfenced), key, member, due ms, value, hash TTL ms.
 _ARM_SCRIPT = """
 if ARGV[1] ~= '' then
   local epoch = tonumber(ARGV[1])
@@ -41,8 +42,9 @@ if ARGV[1] ~= '' then
 end
 redis.call('HSET', KEYS[2], ARGV[2], ARGV[5])
 redis.call('ZADD', KEYS[3], ARGV[4], ARGV[3])
-redis.call('PEXPIRE', KEYS[2], ARGV[6], 'NX')
-redis.call('PEXPIRE', KEYS[2], ARGV[6], 'GT')
+local ttl = math.max(tonumber(ARGV[6]), redis.call('PTTL', KEYS[4]))
+redis.call('PEXPIRE', KEYS[2], ttl, 'NX')
+redis.call('PEXPIRE', KEYS[2], ttl, 'GT')
 return 0
 """
 
@@ -127,10 +129,11 @@ class RedisTimerStore:
         hash_ttl_ms = max(due_ms - _to_ms(self._clock.now()), 0) + self._state_ttl_ms
         result = await self._redis.eval(
             _ARM_SCRIPT,
-            3,
+            4,
             epoch_key(timer.session_id),
             self._hash(timer.session_id),
             _DUE_INDEX,
+            ttl_floor_key(timer.session_id),
             '' if epoch is None else str(int(epoch)),
             timer.key,
             self._member(timer.session_id, timer.key),
@@ -140,6 +143,8 @@ class RedisTimerStore:
         )
         if int(result) == -1:
             raise StaleEpochError(f'epoch {epoch} is stale for session {timer.session_id}')
+        # The script's SET of a newer epoch drops the key's expiry.
+        await slide_ttl(self._redis, self._state_ttl_ms, timer.session_id, epoch_key(timer.session_id))
 
     async def cancel(self, session_id: SessionId, key: str, *, epoch: Epoch | None) -> None:
         result = await self._redis.eval(
@@ -154,6 +159,7 @@ class RedisTimerStore:
         )
         if int(result) == -1:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, epoch_key(session_id))
 
     async def claim_due(self, now: datetime, limit: int, claim_ttl: timedelta) -> list[DueTimer]:
         if limit <= 0:
@@ -169,12 +175,14 @@ class RedisTimerStore:
         )
         timers: list[DueTimer] = []
         for member, value in zip(claimed[::2], claimed[1::2], strict=True):
+            # Left claimed, an unreadable timer comes back after the claim's TTL, possibly to a pod that reads
+            # it, and meanwhile does not hold up the timers claimed with it.
             try:
                 timers.append(self._decode(member, value))
             except UnknownDataPointTypeError:
-                # A newer deploy armed it. Left claimed, it comes back after the claim's TTL, possibly to a pod
-                # that reads it, and meanwhile does not hold up the timers behind it.
                 logger.warning('Skipped a due timer of a DataPoint type this process does not know', timer=member)
+            except Exception:
+                logger.exception('Skipped a due timer that could not be decoded', timer=member)
         return timers
 
     @staticmethod
