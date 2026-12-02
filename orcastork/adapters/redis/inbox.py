@@ -134,14 +134,14 @@ class RedisStreamsInbox:
         return f'inbox:{session_id}'
 
     async def _ensure_group(self, session_id: SessionId) -> None:
-        """Create the session's consumer group, and its stream, unless it already exists."""
+        """Create the session's consumer group, and its stream, unless it already exists, and slide its TTL."""
         try:
             await self._redis.xgroup_create(self._stream(session_id), _GROUP, id='0', mkstream=True)
         except ResponseError as error:
             if 'BUSYGROUP' not in str(error):
                 raise
-            return
-        # Creating the group can create the stream itself; it must expire with the session from then on.
+        # Every read slides the stream too: a run that takes no input still slides the session's other keys,
+        # and a timer finds the session alive by its stream.
         await slide_ttl(self._redis, self._state_ttl_ms, session_id, self._stream(session_id))
 
     @staticmethod

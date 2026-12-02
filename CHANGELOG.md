@@ -34,6 +34,9 @@ no migration path.
 - **Breaking: an inbox entry of a DataPoint type this process does not know is delivered as poison** and
   quarantined, instead of raising out of every pass of the session.
 - The completion tail's per-step log is DEBUG, no longer INFO.
+- **Breaking: the `Inbox` port requires `append_if_exists`**, an append that writes nothing when the
+  session's inbox does not exist (timer delivery uses it so an expired session is never recreated). A
+  third-party `Inbox` adapter implements it: `XADD ... NOMKSTREAM` on Redis.
 - **Breaking: `OperatorContext` takes a `timers` field** (the session's bound `SessionTimers`). Code that
   builds a context itself, such as a unit test, passes one.
 - **Redis TTL refreshes never shorten a key's expiry, and honour a per-session floor** (`keep:{session}`),

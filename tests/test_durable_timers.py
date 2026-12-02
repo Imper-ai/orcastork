@@ -200,8 +200,10 @@ async def test_keys_created_or_reset_after_an_arm_keep_its_extension(
 
 
 async def test_the_timer_hash_outlives_its_due_time_by_the_grace_when_the_state_ttl_is_shorter(
-    redis_client: FakeRedis, fake_clock: FakeClock
+    redis_server: TimeControlledServer, redis_client: FakeRedis, fake_clock: FakeClock
 ) -> None:
+    # Frozen, so the PTTL read back is exactly the expiry the arm set.
+    redis_server.advance(0)
     state_ttl = timedelta(minutes=1)
     runtime = build_redis_runtime(redis_client, state_ttl_ms=state_ttl // timedelta(milliseconds=1), clock=fake_clock)
     due_in = timedelta(minutes=5)
@@ -209,6 +211,32 @@ async def test_the_timer_hash_outlives_its_due_time_by_the_grace_when_the_state_
     await _arm(SessionOrchestrationManager(runtime), SID, fake_clock.now() + due_in)
 
     assert await redis_client.pttl(f'timers:{SID}') >= (due_in + DEFAULT_TIMER_GRACE) // timedelta(milliseconds=1)
+
+
+async def test_a_timer_of_a_session_that_took_no_input_fires_after_the_state_ttl(
+    redis_server: TimeControlledServer, redis_client: FakeRedis, fake_clock: FakeClock
+) -> None:
+    state_ttl = timedelta(minutes=1)
+    runtime = build_redis_runtime(redis_client, state_ttl_ms=state_ttl // timedelta(milliseconds=1), clock=fake_clock)
+    manager = SessionOrchestrationManager(runtime)
+    flow = _parking_flow()
+    await manager.start_session(session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()])
+    # A resume with no input slides the session's other keys; its inbox stream must slide with them.
+    redis_server.advance(50)
+    fake_clock.advance(50)
+    await manager.resume(session_id=SID, namespace_id=NAMESPACE, flow=flow)
+    redis_server.advance(20)
+    fake_clock.advance(20)
+    due_in = state_ttl * 10
+    await _arm(manager, SID, fake_clock.now() + due_in)
+
+    redis_server.advance(due_in.total_seconds())
+    fake_clock.advance(due_in.total_seconds())
+    await _runner(manager, fake_clock, flow).run_timer_pass(fake_clock.now())
+    await _settle()
+
+    assert await runtime.lock.is_complete(SID)
+    assert 'late' in await _values(runtime)
 
 
 async def test_a_timer_of_a_session_whose_inbox_expired_is_dropped_without_recreating_it(
