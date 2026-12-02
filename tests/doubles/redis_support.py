@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 import fakeredis._server as _fakeredis_server
 from fakeredis import FakeServer
@@ -25,6 +26,10 @@ class TimeControlledServer(FakeServer):
             self._original = _fakeredis_server.time.time
         self._now += seconds
         _fakeredis_server.time.time = lambda: self._now
+
+    def now(self) -> datetime:
+        """The server's clock, the one its TTLs and ``TIME`` run on."""
+        return datetime.fromtimestamp(_fakeredis_server.time.time(), UTC)
 
     def reset(self) -> None:
         if self._original is not None:

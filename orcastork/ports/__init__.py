@@ -13,6 +13,7 @@ from .change_set import (
     PendingSession,
     PoisonInboxEntry,
     QuarantinedEntry,
+    RunningSession,
     VersionedDocument,
 )
 from .cooldown_gate import CooldownGate
@@ -47,6 +48,7 @@ __all__ = [
     'QuarantinedEntry',
     'RateLimiter',
     'RetryState',
+    'RunningSession',
     'SessionLock',
     'TimerStore',
     'VersionedDocument',

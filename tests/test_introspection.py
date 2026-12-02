@@ -202,7 +202,7 @@ async def test_intro_fingerprint_mismatch_reported_when_the_flow_changed(fake_cl
 
 async def test_intro_describe_is_read_only_even_while_the_session_is_owned(fake_clock: FakeClock) -> None:
     runtime = build_in_memory_runtime(fake_clock)
-    epoch = await runtime.lock.acquire(SID)  # a live orchestrator owns the session right now
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)  # a live orchestrator owns the session right now
     await runtime.store.write(SID, [work_email()], epoch=epoch)
     operator = make_operator('op', depends_on={EmailDataPoint}, produces={RiskDataPoint})
     flow = _flow(operator)

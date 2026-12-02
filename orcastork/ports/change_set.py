@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, TypeAlias
 
 from ..datapoints import BaseDataPoint
-from ..ids import NamespaceId, SessionId
+from ..ids import Epoch, NamespaceId, SessionId
 
 
 @dataclass(frozen=True)
@@ -69,6 +69,16 @@ class PendingSession:
 
     session_id: SessionId
     namespace_id: NamespaceId
+
+
+@dataclass(frozen=True)
+class RunningSession:
+    """A session indexed as running whose lease expired, the epoch that indexed it, and its resumes so far."""
+
+    session_id: SessionId
+    namespace_id: NamespaceId
+    epoch: Epoch
+    resume_count: int
 
 
 @dataclass(frozen=True)

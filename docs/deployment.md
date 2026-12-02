@@ -73,6 +73,8 @@ runtime = build_redis_runtime(redis, state_ttl_ms=172_800_000)
 | `timers:{session}` | The session's armed timers: key to `<due ms>\|<timer JSON>` |
 | `timers_due` | Every armed timer (`session\|key`), scored by when it is next claimable; never expires |
 | `keep:{session}` | The session's TTL floor: raised past an armed timer's due time, never below a refresh |
+| `running_sessions` | Every session with a run in progress, scored by its lease expiry (Unix ms, server clock); never expires |
+| `running_session` | Each running session's `<epoch>\|<resume count>\|<namespace>`; never expires |
 | `cooldown:{key}` | The manager's scheduling gate |
 | `ratelimit:{key}` | Token-bucket state for capability pacing |
 

@@ -2,7 +2,8 @@
 
 The epoch counter only ever increases, so every grant (including taking over an expired
 lease) mints a strictly higher epoch. Liveness is decided against the injected clock, so
-TTL expiry is deterministic in tests.
+TTL expiry is deterministic in tests. The running index scores each entry by its lease expiry on the
+clock's wall time, the time ``find_expired_running`` is asked about.
 """
 
 from __future__ import annotations
@@ -12,7 +13,8 @@ from datetime import datetime, timedelta
 
 from ...clock import Clock
 from ...exceptions import LockHeldError, StaleEpochError
-from ...ids import Epoch, SessionId
+from ...ids import Epoch, NamespaceId, SessionId
+from ...ports.change_set import RunningSession
 
 DEFAULT_TTL_SECONDS = 30.0
 
@@ -21,6 +23,14 @@ DEFAULT_TTL_SECONDS = 30.0
 class _Lease:
     epoch: int
     expires_at: float
+
+
+@dataclass
+class _RunningEntry:
+    namespace_id: NamespaceId
+    epoch: int
+    expires_at: datetime
+    resume_count: int = 0
 
 
 @dataclass
@@ -36,6 +46,7 @@ class InMemorySessionLock:
         self._ttl = ttl_seconds
         self._sessions: dict[SessionId, _LockState] = {}
         self._pass_expiries: dict[str, float] = {}
+        self._running: dict[SessionId, _RunningEntry] = {}
 
     def _state(self, session_id: SessionId) -> _LockState:
         return self._sessions.setdefault(session_id, _LockState())
@@ -43,12 +54,24 @@ class InMemorySessionLock:
     def _is_live(self, state: _LockState) -> bool:
         return state.lease is not None and self._clock.monotonic() < state.lease.expires_at
 
-    async def acquire(self, session_id: SessionId) -> Epoch:
+    def _lease_expiry(self) -> datetime:
+        return self._clock.now() + timedelta(seconds=self._ttl)
+
+    def _unindex(self, session_id: SessionId, epoch: Epoch) -> None:
+        entry = self._running.get(session_id)
+        if entry is not None and entry.epoch == epoch:
+            del self._running[session_id]
+
+    async def acquire(self, session_id: SessionId, *, namespace_id: NamespaceId) -> Epoch:
         state = self._state(session_id)
         if self._is_live(state):
             raise LockHeldError(f'session {session_id} is already locked')
         state.epoch_counter += 1
         state.lease = _Lease(epoch=state.epoch_counter, expires_at=self._clock.monotonic() + self._ttl)
+        previous = self._running.get(session_id)
+        self._running[session_id] = _RunningEntry(
+            namespace_id, state.epoch_counter, self._lease_expiry(), 0 if previous is None else previous.resume_count
+        )
         return Epoch(state.epoch_counter)
 
     async def renew(self, session_id: SessionId, *, epoch: Epoch) -> None:
@@ -56,11 +79,21 @@ class InMemorySessionLock:
         if state.lease is None or state.lease.epoch != epoch or not self._is_live(state):
             raise StaleEpochError(f'epoch {epoch} does not hold the lock for session {session_id}')
         state.lease.expires_at = self._clock.monotonic() + self._ttl
+        entry = self._running.get(session_id)
+        if entry is not None:
+            entry.expires_at = self._lease_expiry()
 
-    async def release(self, session_id: SessionId, *, epoch: Epoch) -> None:
+    async def release(
+        self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False, reset_resumes: bool = False
+    ) -> None:
         state = self._state(session_id)
         if state.lease is not None and state.lease.epoch == epoch:
             state.lease = None
+        if unindex:
+            self._unindex(session_id, epoch)
+        entry = self._running.get(session_id)
+        if reset_resumes and entry is not None and entry.epoch == epoch:
+            entry.resume_count = 0
 
     async def current_epoch(self, session_id: SessionId) -> Epoch:
         return Epoch(self._state(session_id).epoch_counter)
@@ -76,6 +109,7 @@ class InMemorySessionLock:
         if int(epoch) < state.epoch_counter:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
         state.complete = True
+        self._unindex(session_id, epoch)
 
     async def is_complete(self, session_id: SessionId) -> bool:
         return self._state(session_id).complete
@@ -93,3 +127,23 @@ class InMemorySessionLock:
             return False
         self._pass_expiries[name] = now + ttl.total_seconds()
         return True
+
+    async def find_expired_running(self, before: datetime, limit: int) -> list[RunningSession]:
+        expired = sorted(
+            ((session_id, entry) for session_id, entry in self._running.items() if entry.expires_at < before),
+            key=lambda item: (item[1].expires_at, item[0]),
+        )
+        return [
+            RunningSession(session_id, entry.namespace_id, Epoch(entry.epoch), entry.resume_count)
+            for session_id, entry in expired[: max(limit, 0)]
+        ]
+
+    async def record_resume(self, session_id: SessionId, *, epoch: Epoch, resume_count: int) -> bool:
+        entry = self._running.get(session_id)
+        if entry is None or entry.epoch != epoch or entry.resume_count != resume_count:
+            return False
+        entry.resume_count += 1
+        return True
+
+    async def drop_running(self, session_id: SessionId, *, epoch: Epoch) -> None:
+        self._unindex(session_id, epoch)

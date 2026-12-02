@@ -114,7 +114,7 @@ async def test_e2e_01_pod_handoff_reconstructs_unfinished_work_and_restores_capa
     operators = [collect, score, report]
 
     # Pod A ran `collect` (its Ip is persisted, its watermark advanced) then crashed before the rest.
-    epoch_a = await runtime.lock.acquire(sid)
+    epoch_a = await runtime.lock.acquire(sid, namespace_id=NAMESPACE)
     await runtime.store.write(sid, [ip()], epoch=epoch_a)
     revision = await runtime.store.revision(sid)
     await runtime.store.set_watermark(sid, OperatorId('collect'), revision, epoch=epoch_a)
@@ -152,7 +152,7 @@ async def test_e2e_02_concurrent_pods_resume_one_orphan_exactly_once(fake_clock:
     flow = _flow(scorer, report)
 
     # A predecessor seeded the session then crashed (lease expires) → orphaned.
-    epoch_a = await runtime.lock.acquire(sid)
+    epoch_a = await runtime.lock.acquire(sid, namespace_id=NAMESPACE)
     await runtime.store.write(sid, [work_email()], epoch=epoch_a)
     fake_clock.advance(31.0)
 
@@ -238,7 +238,7 @@ async def test_e2e_05_fenced_predecessor_cannot_mutate_or_complete_after_takeove
     report = make_aggregator('report', depends_on={RiskDataPoint}, on_aggregate=_write_risk_count)
 
     # Predecessor (Pod A) seeds under epoch 1 then stalls; its lease expires.
-    stale_epoch = await runtime.lock.acquire(sid)
+    stale_epoch = await runtime.lock.acquire(sid, namespace_id=NAMESPACE)
     await runtime.store.write(sid, [work_email()], epoch=stale_epoch)
     fake_clock.advance(31.0)
 
@@ -279,7 +279,7 @@ async def test_e2e_06_inbox_arrivals_survive_crash_and_apply_exactly_once(fake_c
     report = make_aggregator('report', depends_on={RiskDataPoint}, on_aggregate=write_score)
 
     # Pod A: one inbox entry claimed-but-unacked (in-flight at the crash), one that arrived while it was down.
-    await runtime.lock.acquire(sid)
+    await runtime.lock.acquire(sid, namespace_id=NAMESPACE)
     await runtime.inbox.append(sid, chat_answer('q1'))
     await runtime.inbox.consume(sid)  # claims q1, then the pod dies before applying/acking it
     await runtime.inbox.append(sid, chat_answer('q2'))  # arrives while the pod is offline
@@ -354,7 +354,7 @@ async def test_e2e_08_pod_kill_during_inbox_wait_is_recovered_by_deliver(fake_cl
     report = make_aggregator('report', depends_on={RiskDataPoint}, on_aggregate=_write_risk_count)
 
     # Pod A seeded the session and was waiting on the inbox when it died (lease expires unreleased).
-    epoch_a = await runtime.lock.acquire(sid)
+    epoch_a = await runtime.lock.acquire(sid, namespace_id=NAMESPACE)
     await runtime.store.write(sid, [work_email()], epoch=epoch_a)
     fake_clock.advance(31.0)
 

@@ -13,13 +13,15 @@ from orcastork.adapters.memory import (
     InMemorySessionLock,
 )
 from orcastork.adapters.redis import RedisRateLimiter
-from orcastork.ids import Epoch, SessionId, new_session_id
+from orcastork.ids import Epoch, NamespaceId, SessionId, new_session_id
 from orcastork.ports import NullRateLimiter
 from orcastork.ports.datapoint_store import EffectClaim, effect_pending_state
 from orcastork.runtime import build_in_memory_runtime
 
 from ..doubles.clock import FakeClock
 from ..doubles.datapoints import work_email
+
+NAMESPACE = NamespaceId('mem-namespace')
 
 
 async def test_mem_01_runtime_round_trip_is_infra_free() -> None:
@@ -48,7 +50,7 @@ async def test_mem_02_lock_expiry_governed_by_fake_clock() -> None:
     runtime = build_in_memory_runtime(clock)
     session = SessionId('mem-session')
 
-    await runtime.lock.acquire(session)
+    await runtime.lock.acquire(session, namespace_id=NAMESPACE)
     assert await runtime.lock.is_held(session)  # no wall-clock time passes on its own
 
     clock.advance(31.0)
@@ -107,9 +109,9 @@ async def test_mem_07_stale_release_does_not_free_successors_live_lease() -> Non
     lock = InMemorySessionLock(clock, ttl_seconds=30.0)
     session = SessionId('mem-stale-release')
 
-    epoch1 = await lock.acquire(session)
+    epoch1 = await lock.acquire(session, namespace_id=NAMESPACE)
     clock.advance(31.0)  # epoch 1's lease expires
-    epoch2 = await lock.acquire(session)  # epoch 2 takes over, now the live holder
+    epoch2 = await lock.acquire(session, namespace_id=NAMESPACE)  # epoch 2 takes over, now the live holder
     assert int(epoch2) > int(epoch1)
 
     await lock.release(session, epoch=epoch1)  # the stale predecessor tries to release

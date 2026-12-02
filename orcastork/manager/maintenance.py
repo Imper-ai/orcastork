@@ -1,11 +1,11 @@
 """``MaintenanceRunner`` — the host's periodic backstop passes, run on every pod.
 
-The sweep pass re-drives stalled sessions, then calls the host's hook. Every pod runs the loop, but the
-pass takes a cluster-wide token first, so each pass runs on one pod per interval. The timer pass delivers
-due timers in a loop of its own, so a slow sweep never holds a timer back. It takes no token: each pod
-claims a share of the due timers. The host starts the runner with its manager. On shutdown it awaits
-``runner.stop()``, then ``manager.close()`` to cancel the runs the timer pass started, and only then closes
-the clients the runtime's adapters use.
+The sweep pass re-drives stalled sessions, resumes the sessions whose pod died mid-run, then calls the host's
+hook. Every pod runs the loop, but the pass takes a cluster-wide token first, so each pass runs on one pod per
+interval. The timer pass delivers due timers in a loop of its own, so a slow sweep never holds a timer back. It
+takes no token: each pod claims a share of the due timers. The host starts the runner with its manager. On
+shutdown it awaits ``runner.stop()``, then ``manager.close()`` to cancel the runs the timer pass started, and
+only then closes the clients the runtime's adapters use.
 """
 
 from __future__ import annotations
@@ -20,7 +20,12 @@ from loguru import logger
 from ..clock import Clock
 from ..flow import FlowDefinition
 from ..ids import SessionId
-from .manager import DEFAULT_TIMER_CLAIM_TTL, SessionOrchestrationManager
+from .manager import (
+    DEFAULT_MAX_RESUMES,
+    DEFAULT_ORPHAN_GRACE,
+    DEFAULT_TIMER_CLAIM_TTL,
+    SessionOrchestrationManager,
+)
 
 SweepHook = Callable[[datetime], Awaitable[None]]
 
@@ -44,6 +49,8 @@ class MaintenanceRunner:
         timer_interval: timedelta = timedelta(seconds=1),
         timer_batch_size: int = 100,
         timer_claim_ttl: timedelta = DEFAULT_TIMER_CLAIM_TTL,
+        orphan_grace: timedelta | None = None,
+        max_resumes: int = DEFAULT_MAX_RESUMES,
         rng: random.Random | None = None,
     ) -> None:
         self._manager = manager
@@ -57,6 +64,8 @@ class MaintenanceRunner:
         self._timer_interval = timer_interval
         self._timer_batch_size = timer_batch_size
         self._timer_claim_ttl = timer_claim_ttl
+        self._orphan_grace = DEFAULT_ORPHAN_GRACE if orphan_grace is None else orphan_grace
+        self._max_resumes = max_resumes
         self._rng = rng or random.Random()
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -119,6 +128,17 @@ class MaintenanceRunner:
             resumed = await self._manager.redrive_stalled(limit=self._sweep_batch_size, flow_for=self._flow_for)
         except Exception:
             logger.exception('Re-driving stalled sessions failed')
+            succeeded = False
+        try:
+            resumed += await self._manager.resume_orphans(
+                now=now,
+                limit=self._sweep_batch_size,
+                flow_for=self._flow_for,
+                grace=self._orphan_grace,
+                max_resumes=self._max_resumes,
+            )
+        except Exception:
+            logger.exception('Resuming sessions whose pod died failed')
             succeeded = False
         if self._sweep_hook is not None:
             try:

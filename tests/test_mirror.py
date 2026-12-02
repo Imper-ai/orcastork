@@ -283,7 +283,7 @@ async def test_mir_08_resume_primes_each_pre_rehydration_watermark_once(fake_clo
     runtime = replace(build_in_memory_runtime(fake_clock), store=store)
     # A predecessor ran the watcher (watermark at revision 1), then merged one more relevant
     # DataPoint (revision 2) and died; its lease expires.
-    epoch = await runtime.lock.acquire(SID)
+    epoch = await runtime.lock.acquire(SID, namespace_id=NAMESPACE)
     seen_by_watcher = await runtime.store.write(SID, [ip('203.0.113.1')], epoch=epoch)
     await runtime.store.set_watermark(SID, OperatorId('watcher'), seen_by_watcher, epoch=epoch)
     await runtime.store.write(SID, [ip('203.0.113.2')], epoch=epoch)

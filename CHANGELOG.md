@@ -57,6 +57,10 @@ no migration path.
   backoff. Each run of a retry operator is marked in flight first: a later lease holder that finds the
   marker spends an attempt for it, while a stop the orchestrator makes itself (the session deadline, a
   shutdown) clears it without counting.
+- **Breaking: `SessionLock.acquire` takes `namespace_id`, `release` takes `unindex` and
+  `reset_resumes`**, and the `SessionLock` port requires `find_expired_running`, `record_resume` and
+  `drop_running` (see orphan resume, below). A caller of `acquire` passes the session's namespace; a
+  third-party lock adapter keeps the running index in its lease operations.
 
 ### Added
 
@@ -102,6 +106,23 @@ no migration path.
   again after a crash, so its emission must be idempotent. Until it commits the operator neither runs
   nor starts a fresh sequence, and gathering does not end; a hook that raises is called again on the
   operator's retry backoff (at least 1 s apart), bounded by the session deadline.
+- **Orphan resume.** The sweep pass now runs `SessionOrchestrationManager.resume_orphans` between
+  `redrive_stalled` and the host hook, resuming the sessions whose pod died mid-run. The lock keeps a
+  running index in its lease operations: `acquire` enters the session scored by its lease expiry,
+  `renew` moves the score, and a parking `release(..., unindex=True)` and `mark_complete` remove it,
+  each in the same atomic step and only for the epoch that entered it, so a superseded run never
+  unindexes its successor (Redis: the `running_sessions` sorted set, scored on the server's clock, and
+  the `running_session` hash). A run that raises or is cancelled, a pod shutdown included, frees its
+  lease but stays indexed, so it is resumed too; a cancelled run's release resets its resume count,
+  since a graceful stop is not a crash. The sweep reads the entries whose lease expired `orphan_grace`
+  (one lease renewal interval, 10 s) ago (`SessionLock.find_expired_running`, `RunningSession` in
+  `orcastork.ports`): a completed session, or one with no state left, leaves the index, a held one is
+  left to its owner, and any other is counted and resumed. The count is a compare-and-increment
+  against the entry the sweep read (`record_resume`), so two sweeps, or a newer run, never spend it
+  twice. A session already resumed `max_resumes` (3) times is marked complete without a run, and
+  logged at ERROR, so a session that kills every pod resuming it, or whose run always raises, stops:
+  the host sees it complete without having ended its path. Parking or completing resets the count.
+  Both are `MaintenanceRunner` settings.
 - **`SessionOrchestrationManager.close`**, which cancels the runs the manager started in the background
   (timer drives and deferred rechecks) and waits for them to unwind, each releasing its lease. The host
   awaits it after `MaintenanceRunner.stop()` and before closing its clients, so no run is left on a
@@ -109,6 +130,8 @@ no migration path.
 
 ### Fixed
 
+- **A run that raises before its first gather releases its lease with the original error**, not an
+  `UnboundLocalError` from the release path.
 - **A park rechecks the inbox before it releases the lease.** A delivery landing as the session
   parked waited for the delivering pod's in-memory recheck, and was stranded if that pod died. It is
   now gathered on the same epoch.
