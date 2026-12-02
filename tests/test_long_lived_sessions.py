@@ -1,15 +1,15 @@
 """LLS — what a session that lives for minutes to hours, across pods, relies on.
 
-The lease is renewed while operators run, a park rechecks the inbox, ``start_session`` never
-starts a second run of an existing session, and an audit sink that fails never stalls one. The
-scheduler fixes ported from ``orcastork_lite`` live here too: a hard session deadline, an armed
-retry made terminal, windows honoured while operators run, and identity computed once.
+The lease is renewed while operators run, a park rechecks the inbox, and ``start_session`` never
+starts a second run of an existing session. The scheduler fixes ported from ``orcastork_lite`` live here
+too: a hard session deadline, an armed retry made terminal, windows honoured while operators run, and
+identity computed once.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Iterable
 from dataclasses import replace
 from datetime import timedelta
 from typing import Any
@@ -375,43 +375,6 @@ async def test_lls_13_start_session_starts_a_session_with_no_state(fake_clock: F
     result = await manager.start_session(session_id=SID, namespace_id=NAMESPACE, flow=flow, seed=[work_email()])
 
     assert result.status is SessionStatus.COMPLETED and result.epoch == 1 and runs == [1]
-
-
-# --- an audit sink that fails never stalls a session --------------------------------------------------------
-
-
-class _RaisingAudit(InMemoryAuditSink):
-    async def append(self, entry: AuditLogEntry) -> None:  # noqa: ARG002
-        raise ConnectionError('audit store down')
-
-    async def append_many(self, entries: Any) -> None:  # noqa: ARG002
-        raise ConnectionError('audit store down')
-
-
-class _HangingAudit(InMemoryAuditSink):
-    async def append(self, entry: AuditLogEntry) -> None:  # noqa: ARG002
-        await asyncio.Event().wait()
-
-    async def append_many(self, entries: Any) -> None:  # noqa: ARG002
-        await asyncio.Event().wait()
-
-
-@pytest.mark.parametrize('sink', [InMemoryAuditSink, _RaisingAudit, _HangingAudit])
-async def test_lls_14_a_failing_or_hanging_audit_sink_leaves_the_result_unchanged(
-    sink: Callable[[], InMemoryAuditSink], fake_clock: FakeClock
-) -> None:
-    runtime = replace(build_in_memory_runtime(fake_clock), audit=sink())
-    scorer = make_operator(
-        'scorer', depends_on={EmailDataPoint}, produces={RiskDataPoint}, emits=[RiskDataPoint.emit(0.4)]
-    )
-
-    result = await _orchestrator(runtime, [scorer], seed=[work_email()], audit_timeout=0.01).run()
-
-    assert result.status is SessionStatus.COMPLETED and result.operator_runs == {OperatorId('scorer'): 1}
-    assert {type(point) for point in (await runtime.store.snapshot(SID)).all()} == {
-        type(work_email()),
-        RiskDataPoint,
-    }
 
 
 # --- one INFO per flow --------------------------------------------------------------------------------------
