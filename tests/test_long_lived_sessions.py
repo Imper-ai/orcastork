@@ -186,6 +186,7 @@ async def test_lls_05_an_armed_retry_becomes_terminal_when_its_operator_loses_re
     assert any('lost readiness' in record['message'] for record in records)
     # Terminal like any failure: the watermark the retry held back advances to what the failed run saw.
     assert await runtime.store.get_watermark(SID, OperatorId('flaky')) is not None
+    assert await runtime.store.get_retry_state(SID, OperatorId('flaky')) is None  # nothing is owed any more
     assert fake_clock.monotonic() == 0.0  # nothing waited out a window that could never fire
 
 

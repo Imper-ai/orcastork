@@ -81,6 +81,11 @@ class StateMirrorError(OrchestrationError):
     """
 
 
+# --- operator retry -------------------------------------------------------------------
+class RetryLater(Exception):  # noqa: N818  # the name reads as the operator's request, not an error
+    """Raised by an operator run to ask for a retry: it spends an attempt like a failure, logged at INFO."""
+
+
 # --- aggregation ----------------------------------------------------------------------
 class AggregatorDeadLetteredError(OrchestrationError):
     """An aggregator exhausted its retries and was dead-lettered."""

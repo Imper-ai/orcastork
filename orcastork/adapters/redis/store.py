@@ -32,7 +32,7 @@ from ...datapoints import BaseDataPoint, DataPointView, canonical_value, parse_d
 from ...exceptions import StaleEpochError, UnknownDataPointTypeError
 from ...ids import Epoch, OperatorId, Revision, SessionId
 from ...ports.change_set import ChangeSet
-from ...ports.datapoint_store import EffectClaim
+from ...ports.datapoint_store import EffectClaim, RetryState
 from .ttl import DEFAULT_STATE_TTL_MS, extend_ttl_until, slide_ttl
 
 
@@ -61,8 +61,9 @@ end
 return rev
 """
 
-# Atomically epoch-guard a session-meta hash-field write (a watermark, the wall-clock deadline,
-# the flow fingerprint): a stale epoch is rejected, and the highest ACCEPTED epoch is recorded.
+# Atomically epoch-guard a session-meta hash-field write (a watermark, a retry state, the wall-clock
+# deadline, the flow fingerprint): a stale epoch is rejected, and the highest ACCEPTED epoch is recorded.
+# With no value in ARGV[3] the field is deleted instead.
 # Ownership is the lock's job; recording the epoch on every guarded write is what completes
 # stale-writer rejection — a session whose first store mutation is one of these fields must
 # still fence a later lower-epoch writer.
@@ -71,7 +72,11 @@ local epoch = tonumber(ARGV[1])
 local stored = tonumber(redis.call('GET', KEYS[1]) or '0')
 if epoch < stored then return -1 end
 if epoch > stored then redis.call('SET', KEYS[1], epoch) end
-redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
+if #ARGV < 3 then
+  redis.call('HDEL', KEYS[2], ARGV[2])
+else
+  redis.call('HSET', KEYS[2], ARGV[2], ARGV[3])
+end
 return 0
 """
 
@@ -237,6 +242,7 @@ class RedisDataPointStore:
             added_key,
             upd_key,
             f'wm:{session_id}',
+            f'retry:{session_id}',
             f'fx:{session_id}',
             f'meta:{session_id}',
         )
@@ -291,6 +297,31 @@ class RedisDataPointStore:
         if int(result) == -1:
             raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
         await slide_ttl(self._redis, self._state_ttl_ms, session_id, epoch_key, f'wm:{session_id}')
+
+    async def get_retry_state(self, session_id: SessionId, operator_id: OperatorId) -> RetryState | None:
+        raw = await self._redis.hget(f'retry:{session_id}', operator_id)
+        if raw is None:
+            return None
+        stored = orjson.loads(raw)
+        relaunch_at = stored['relaunch_at']
+        return RetryState(
+            failed_attempts=stored['failed_attempts'],
+            relaunch_at=None if relaunch_at is None else datetime.fromisoformat(relaunch_at),
+            in_flight=stored['in_flight'],
+            is_exhausted=stored['is_exhausted'],
+        )
+
+    async def set_retry_state(
+        self, session_id: SessionId, operator_id: OperatorId, state: RetryState | None, *, epoch: Epoch
+    ) -> None:
+        epoch_key, _, _, _, _ = self._keys(session_id)
+        value = () if state is None else (orjson.dumps(state).decode(),)
+        result = await self._redis.eval(
+            _GUARDED_FIELD_SCRIPT, 2, epoch_key, f'retry:{session_id}', str(int(epoch)), operator_id, *value
+        )
+        if int(result) == -1:
+            raise StaleEpochError(f'epoch {epoch} is stale for session {session_id}')
+        await slide_ttl(self._redis, self._state_ttl_ms, session_id, epoch_key, f'retry:{session_id}')
 
     async def claim_effect(
         self, session_id: SessionId, effect_key: str, *, epoch: Epoch, reclaim_stale: bool
@@ -369,6 +400,7 @@ class RedisDataPointStore:
             session_id,
             *self._keys(session_id),
             f'wm:{session_id}',
+            f'retry:{session_id}',
             f'fx:{session_id}',
             f'meta:{session_id}',
         )

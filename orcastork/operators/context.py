@@ -30,6 +30,12 @@ class InvocationDelta:
     is_first_invocation: bool  # first run → `added` is the full current set
 
 
+@dataclass(frozen=True)
+class Attempt:
+    number: int  # 1-based, counted across parks, takeovers and dead pods
+    is_last: bool  # a failure of this attempt spends the retry budget
+
+
 class CapabilityView:
     """Read view over the currently-available capabilities (resolve → preferred provider)."""
 
@@ -94,6 +100,7 @@ class OperatorContext:
     timers: SessionTimers  # the session's durable timers, fenced by this run's epoch
     aggregation: AggregationHelpers | None = None  # set only for aggregators (durable-write API)
     is_final: bool = False  # True only during the authoritative finalize pass; False for interim runs
+    attempt: Attempt | None = None  # set for an operator whose policy declares `retry`
 
     def latest[T: BaseDataPoint[Any]](self, data_point_type: type[T]) -> T | None:
         """The newest DataPoint of ``data_point_type`` by ``last_retrieved`` (ergonomic single-read)."""

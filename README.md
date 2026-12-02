@@ -514,7 +514,14 @@ What you get on the `ctx` (`OperatorContext`):
   — never an in-task sleep, so lease renewal, the deadline and inbox draining stay live
   throughout). The failed attempt's watermark is *not* advanced, so the relaunch re-presents
   the same delta; its already-merged emissions are harmless to re-emit (keyed-merge).
-  `None` (the default) abandons the operator after a single failed run.
+  `None` (the default) abandons the operator after a single failed run. The attempt count and
+  the owed relaunch live in the session, so a park, a takeover or a dead pod keeps them: a
+  durable timer relaunches a parked session when the backoff ends (a backoff longer than
+  `park_after` parks the session), and a run whose pod died spends an attempt. A run reads
+  `ctx.attempt` (`number`, `is_last`); raising `RetryLater` spends an attempt like a failure,
+  logged at INFO; `max_delay` caps the backoff. When the budget is spent, `on_exhausted(ctx)`
+  emits the operator's terminal outcome. It runs once, or again after a crash, so its
+  emission must be idempotent.
 
 ### 4. Using a capability from an operator
 

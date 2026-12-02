@@ -71,17 +71,20 @@ from ..audit import (
 from ..capabilities.availability import CapabilityActivator
 from ..capabilities.base import Capability
 from ..datapoints import BaseDataPoint, DataPointView, MergeKind
-from ..exceptions import AggregatorDeadLetteredError, CompletionTailTimeoutError, StaleEpochError
+from ..exceptions import AggregatorDeadLetteredError, CompletionTailTimeoutError, RetryLater, StaleEpochError
 from ..flow import FlowIdentity
 from ..graph import CircuitBreaker, backward_reachable, build_graph, find_cycles, validate_acyclic_or_bounded
 from ..ids import CapabilityId, Epoch, NamespaceId, OperatorId, Revision, SessionId
-from ..operators import Aggregator, EffectGuard, Operator, OperatorContext, RerunOn, SessionTimers
+from ..operators import Aggregator, Attempt, EffectGuard, Operator, OperatorContext, RerunOn, SessionTimers
 from ..operators.context import CapabilityView, InvocationDelta
 from ..ports.change_set import DeliveredInboxEntry, InboxEntry, PoisonInboxEntry
+from ..ports.datapoint_store import RetryState
 from ..runtime import OrchestratorRuntime
 from ..scheduling import (
     CompletionCondition,
     DebounceController,
+    RetryDue,
+    RetryDueValue,
     is_ready,
     normalize_completion,
     operator_delta,
@@ -106,6 +109,8 @@ DEFAULT_MAX_INBOX_DELIVERIES = 5
 # touches it, small enough that a runaway streaming operator cannot grow the heap without limit
 # (the founding Reactive Streams lesson — backpressure, not unbounded buffering).
 DEFAULT_EMISSION_QUEUE_SIZE = 1024
+# Owns the exhaustion hooks' effect marks, so each is `exhausted:{operator_id}` and never meets an operator's own key.
+_EXHAUSTION_MARK_OWNER = OperatorId('exhausted')
 
 
 class SessionStatus(Enum):
@@ -151,11 +156,12 @@ class _Completed:
 @dataclass(frozen=True)
 class _ArmedRetry:
     """What a relaunch owes the failure it retries: the error to report if it can never run, and the
-    revision the failed run observed, which the retry deliberately left un-advanced as its watermark."""
+    revision the failed run observed, which the retry deliberately left un-advanced as its watermark.
+    Both are unknown for a retry restored from the store."""
 
-    error: Exception
-    observed_revision: Revision
-    attempt: int
+    error: Exception | None
+    observed_revision: Revision | None
+    attempt: int  # the failed-attempt count, as stored and as its relaunch timer's RetryDue carries it
 
 
 @dataclass
@@ -183,6 +189,7 @@ class _GatherPlan:
     runnable: list[_Runnable]  # operators to launch now (first-runs + due reruns/retries, never already-running)
     not_yet_run: list[type[Operator]]  # for the graph-aware quiescence check
     next_due_in: float | None  # seconds until the soonest armed-but-not-due rerun/retry, else None
+    rerun_window_armed: bool  # a debounce window holds gathering open; retry windows alone may park
     present_types: frozenset[type[BaseDataPoint[Any]]]  # DataPoint types in the snapshot (quiescence check)
     available_types: frozenset[type[Capability]]  # available capability types (quiescence check)
 
@@ -257,6 +264,7 @@ class Orchestrator:
         self._runs: dict[OperatorId, int] = {}
         self._failed_attempts: dict[OperatorId, int] = {}  # consecutive failures of the current retry sequence
         self._armed_retries: dict[OperatorId, _ArmedRetry] = {}  # the failure each armed retry window stands for
+        self._exhaustion_owed: dict[OperatorId, int] = {}  # operators whose hook the next pass calls, by attempt
         self._deadline_hit = False  # a clipped run reported the session deadline passing under it
         self._prev_caps: dict[OperatorId, frozenset[CapabilityId]] = {}
         self._watermarks: dict[OperatorId, Revision | None] = {}  # rehydrated once per gather (sole writer)
@@ -656,13 +664,17 @@ class Orchestrator:
         for watermark in sorted({mark for mark in self._watermarks.values() if mark is not None}):
             await self._mirror.prime_change_baseline(watermark)
         self._deadline_hit = False
+        await self._restore_retries(epoch, breaker, retries)
         try:
             while not self._deadline_hit and self._runtime.clock.monotonic() < deadline:
                 last_renew = await self._renew_lease_if_due(epoch, last_renew)
-                await self._drain_inbox(epoch)
+                await self._drain_inbox(epoch, retries)
                 view = await self._mirror.snapshot(self._session_id)
                 observed = await self._mirror.revision(self._session_id)  # the revision `view` reflects
                 capabilities = await self._refresh_capabilities(activator, view, epoch)
+                if self._exhaustion_owed:
+                    await self._run_exhaustion_hooks(epoch, view, capabilities)
+                    continue  # the hooks' emissions are new data this pass's view predates
                 # Evaluated once per pass and shared with the plan on purpose: "may an interim
                 # window be abandoned" and "may the loop break to aggregation" are the same
                 # question asked twice, and a pass that answered them against different views
@@ -691,8 +703,11 @@ class Orchestrator:
                     # Record prev_caps + the observed revision at launch: both must reflect what this run
                     # saw, and by completion the live store/capability set will have moved on.
                     self._prev_caps[runnable.operator.operator_id] = capabilities.available_ids()
+                    attempt = await self._mark_in_flight(runnable.operator, epoch)
                     task = asyncio.create_task(
-                        self._run_one(runnable.operator, runnable.delta, epoch, view, capabilities, queue, remaining)
+                        self._run_one(
+                            runnable.operator, runnable.delta, epoch, view, capabilities, queue, remaining, attempt
+                        )
                     )
                     running[runnable.operator.operator_id] = _Running(task, observed)
                     if runnable.is_retry:
@@ -721,7 +736,7 @@ class Orchestrator:
                     signals = [first, *self._drain_signals(queue)]
                     await self._consume_batch(signals, epoch, breaker, retries, running)
                     continue
-                if plan.next_due_in is not None:
+                if plan.next_due_in is not None and (completion_satisfied or plan.rerun_window_armed):
                     await self._runtime.clock.sleep(plan.next_due_in)  # fast-forward to the soonest rerun window
                     continue
                 if completion_satisfied:
@@ -732,8 +747,12 @@ class Orchestrator:
                 # make progress from within the session — wait for mid-session input (a user action, a
                 # webhook) to arrive on the inbox, bounded by the session deadline, then re-plan. The
                 # idle window restarts here on every wait: an inbox arrival is activity, so only
-                # *continuous* idleness can park the session.
-                wait = await self._wait_for_inbox(epoch, deadline, last_renew, park_at=self._park_at())
+                # *continuous* idleness can park the session. An armed retry ends the wait when it comes
+                # due, and may be parked through: its durable timer resumes the session.
+                wake_at = deadline
+                if plan.next_due_in is not None:
+                    wake_at = min(deadline, self._runtime.clock.monotonic() + plan.next_due_in)
+                wait = await self._wait_for_inbox(epoch, wake_at, last_renew, park_at=self._park_at())
                 last_renew = wait.last_renew
                 if wait.parked:
                     return True
@@ -749,6 +768,10 @@ class Orchestrator:
                 )
         finally:
             await self._drain_remaining(queue, running, epoch, breaker, retries)
+        if self._exhaustion_owed:
+            # A failure consumed as gathering stopped still owes its hook before the session aggregates.
+            view = await self._mirror.snapshot(self._session_id)
+            await self._run_exhaustion_hooks(epoch, view, await self._refresh_capabilities(activator, view, epoch))
         return False
 
     def _renew_due_in(self, last_renew: float) -> float:
@@ -805,8 +828,9 @@ class Orchestrator:
         Event-driven, not polling: one long-lived push subscription (``Inbox.wait_for_entry``)
         is raced against a renew-cadence timer on the injected clock, so the lease stays alive
         across an arbitrarily long wait and tests stay deterministic. The wait ends at the
-        earliest of: an inbox wakeup (re-plan), the session deadline (the gather loop exits and
-        aggregation runs, exactly like a deadline hit with operators in flight), or ``park_at``
+        earliest of: an inbox wakeup (re-plan), ``deadline`` (the session deadline, where the gather loop
+        exits and aggregation runs exactly like a deadline hit with operators in flight, or an armed
+        retry's due time, where the loop re-plans and relaunches it), or ``park_at``
         (the session parks — holding a task, a subscription and a renewing lease for an
         hours-long human-in-the-loop wait would waste the pod). A wakeup landing in the same
         pass as an elapsed park window wins: data beats parking. A fenced renew raises
@@ -846,9 +870,9 @@ class Orchestrator:
                 await asyncio.gather(waiter, return_exceptions=True)
 
     def _park_at(self) -> float | None:
-        # Parking is measured only from entering an inbox wait (continuous idleness). Armed
-        # retry/debounce windows go through the next_due_in sleep path instead — they are
-        # scheduled progress, never idleness, so they can never park the session.
+        # Parking is measured only from entering an inbox wait (continuous idleness). Armed debounce
+        # windows go through the next_due_in sleep path instead — scheduled progress, never idleness, so
+        # they never park the session. A retry window may park it: its durable timer resumes the session.
         return None if self._park_after is None else self._runtime.clock.monotonic() + self._park_after
 
     async def _remaining_session_budget(self, epoch: Epoch) -> float:
@@ -911,6 +935,7 @@ class Orchestrator:
                 session_id=self._session_id,
                 operator_id=signal.operator_id,
             )
+            await self._clear_in_flight(signal.operator_id, epoch)
             return
         self._runs[signal.operator_id] = self._runs.get(signal.operator_id, 0) + 1
         # Every attempt counts toward the breaker: it bounds cycle iterations, and a retried run on a
@@ -921,6 +946,7 @@ class Orchestrator:
         retrying = False
         if signal.error is None:
             self._failed_attempts.pop(signal.operator_id, None)
+            await self._store_retry_state(signal.operator_id, None, epoch)
             logger.debug(
                 'Operator run succeeded',
                 session_id=self._session_id,
@@ -928,11 +954,15 @@ class Orchestrator:
                 run_count=self._runs[signal.operator_id],
             )
         else:
-            self._failed_attempts[signal.operator_id] = attempt
-            retrying = self._maybe_schedule_retry(signal.operator_id, breaker, retries)
-            if not retrying:
-                # Terminal — a later data-driven rerun starts a fresh attempt sequence.
-                self._failed_attempts.pop(signal.operator_id, None)
+            retrying = await self._count_failed_attempt(
+                signal.operator_id,
+                attempt,
+                error=signal.error,
+                observed_revision=record.observed_revision,
+                breaker=breaker,
+                retries=retries,
+                epoch=epoch,
+            )
             self._log_run_failure(signal.operator_id, signal.error, attempt=attempt, retrying=retrying)
         outcome = OperatorOutcome.FAILED if signal.error is not None else OperatorOutcome.SUCCEEDED
         await self._audit_operator_run(
@@ -944,8 +974,6 @@ class Orchestrator:
             run_seconds=signal.run_seconds,
             error=signal.error,
         )
-        if retrying and signal.error is not None:
-            self._armed_retries[signal.operator_id] = _ArmedRetry(signal.error, record.observed_revision, attempt)
         if retrying:
             # A retried failure keeps its old watermark: the failed attempt never durably processed its
             # delta, so the relaunch must re-present the same changes. Its emissions are already merged —
@@ -958,22 +986,178 @@ class Orchestrator:
         # still count as new data and be able to trigger a rerun.
         await self._advance_watermark(signal.operator_id, record.observed_revision, epoch)
 
-    def _maybe_schedule_retry(
-        self, operator_id: OperatorId, breaker: CircuitBreaker, retries: DebounceController
+    async def _count_failed_attempt(
+        self,
+        operator_id: OperatorId,
+        attempt: int,
+        *,
+        error: Exception | None,
+        observed_revision: Revision | None,
+        breaker: CircuitBreaker,
+        retries: DebounceController,
+        epoch: Epoch,
     ) -> bool:
-        """Arm a loop-scheduled relaunch of a failed run; False when the failure is terminal."""
+        """Spend ``attempt`` on a failed run and arm its relaunch; False when the failure is terminal.
+
+        The relaunch is armed twice: durably, as stored state plus a timer that resumes a parked session,
+        and in memory, so a live session does not wait for the timer pass.
+        """
         policy = self._operators_by_id[operator_id].policy.retry
-        failed = self._failed_attempts[operator_id]
-        # A tripped breaker is terminal even with attempts remaining — an armed retry could never launch.
-        if policy is None or failed >= policy.max_attempts or breaker.is_tripped(operator_id):
+        if policy is None:
             return False
-        delay = backoff_delays(policy, seed=seed_for(self._session_id, operator_id))[failed - 1]
+        # Terminal either way — a later data-driven rerun starts a fresh attempt sequence.
+        self._failed_attempts.pop(operator_id, None)
+        if attempt >= policy.max_attempts:
+            # Stored before the hook runs, so a crash in between calls the hook again on resume.
+            exhausted = RetryState(attempt, relaunch_at=None, in_flight=False, is_exhausted=True)
+            await self._store_retry_state(operator_id, exhausted, epoch)
+            self._exhaustion_owed[operator_id] = attempt
+            return False
+        # A tripped breaker is terminal even with attempts remaining — an armed retry could never launch.
+        if breaker.is_tripped(operator_id):
+            await self._store_retry_state(operator_id, None, epoch)
+            return False
+        self._failed_attempts[operator_id] = attempt
+        delay = backoff_delays(policy, seed=seed_for(self._session_id, operator_id))[attempt - 1]
+        relaunch_at = self._runtime.clock.now() + timedelta(seconds=delay)
+        owed = RetryState(attempt, relaunch_at, in_flight=False, is_exhausted=False)
+        await self._store_retry_state(operator_id, owed, epoch)
+        due = RetryDue.emit(RetryDueValue(operator_id=operator_id, attempt=attempt)).finalize(
+            retrieved_by=operator_id, at=self._runtime.clock.now()
+        )
+        await self._session_timers(epoch).arm(f'retry:{operator_id}', relaunch_at, due)
         retries.schedule(operator_id, window=timedelta(seconds=delay))
+        self._armed_retries[operator_id] = _ArmedRetry(error, observed_revision, attempt)
         self._runtime.telemetry.operator_retries_total.add(1, {'operator_id': operator_id})
         return True
 
+    async def _restore_retries(self, epoch: Epoch, breaker: CircuitBreaker, retries: DebounceController) -> None:
+        """Rehydrate each operator's retry sequence from the store, as a resume on any pod must."""
+        for operator in self._gathering:
+            if operator.policy.retry is None:
+                continue
+            state = await self._runtime.store.get_retry_state(self._session_id, operator.operator_id)
+            if state is None:
+                continue
+            if state.is_exhausted:
+                self._exhaustion_owed[operator.operator_id] = state.failed_attempts
+                continue
+            self._failed_attempts[operator.operator_id] = state.failed_attempts
+            if state.in_flight:
+                # Only a holder that died or lost its lease mid-run leaves the marker: every other stop clears it.
+                logger.warning(
+                    'An operator run was in flight when its lease holder died; it spends an attempt',
+                    session_id=self._session_id,
+                    operator_id=operator.operator_id,
+                    attempt=state.failed_attempts + 1,
+                )
+                await self._count_failed_attempt(
+                    operator.operator_id,
+                    state.failed_attempts + 1,
+                    error=None,
+                    observed_revision=None,
+                    breaker=breaker,
+                    retries=retries,
+                    epoch=epoch,
+                )
+            elif state.relaunch_at is not None:
+                backoff_left = max(state.relaunch_at - self._runtime.clock.now(), timedelta(0))
+                retries.schedule(operator.operator_id, window=backoff_left)
+                self._armed_retries[operator.operator_id] = _ArmedRetry(None, None, state.failed_attempts)
+
+    def _accept_retry_due(self, due: RetryDueValue, retries: DebounceController) -> None:
+        armed = self._armed_retries.get(due.operator_id)
+        if armed is None or armed.attempt != due.attempt:
+            logger.debug(
+                'Ignored a retry timer the retry state no longer owes',
+                session_id=self._session_id,
+                operator_id=due.operator_id,
+                attempt=due.attempt,
+            )
+            return
+        retries.schedule(due.operator_id, window=timedelta(0))
+
+    async def _mark_in_flight(self, operator: type[Operator], epoch: Epoch) -> Attempt | None:
+        """Record a run as started, so a later lease holder counts it if this pod dies; returns its attempt."""
+        policy = operator.policy.retry
+        if policy is None:
+            return None
+        failed = self._failed_attempts.get(operator.operator_id, 0)
+        started = RetryState(failed, relaunch_at=None, in_flight=True, is_exhausted=False)
+        await self._store_retry_state(operator.operator_id, started, epoch)
+        return Attempt(number=failed + 1, is_last=failed + 1 >= policy.max_attempts)
+
+    async def _clear_in_flight(self, operator_id: OperatorId, epoch: Epoch) -> None:
+        """Unmark a run this orchestrator stopped itself: a stop it chose spends no attempt."""
+        if self._operators_by_id[operator_id].policy.retry is None:
+            return
+        failed = self._failed_attempts.get(operator_id, 0)
+        stopped = RetryState(failed, relaunch_at=None, in_flight=False, is_exhausted=False) if failed else None
+        await self._store_retry_state(operator_id, stopped, epoch)
+
+    async def _store_retry_state(self, operator_id: OperatorId, state: RetryState | None, epoch: Epoch) -> None:
+        if self._operators_by_id[operator_id].policy.retry is not None:
+            await self._runtime.store.set_retry_state(self._session_id, operator_id, state, epoch=epoch)
+
+    async def _run_exhaustion_hooks(self, epoch: Epoch, view: DataPointView, capabilities: CapabilityView) -> None:
+        owed, self._exhaustion_owed = self._exhaustion_owed, {}
+        for operator_id, attempt in sorted(owed.items()):
+            await self._run_exhaustion_hook(self._operators_by_id[operator_id], attempt, epoch, view, capabilities)
+
+    async def _run_exhaustion_hook(
+        self, operator: type[Operator], attempt: int, epoch: Epoch, view: DataPointView, capabilities: CapabilityView
+    ) -> None:
+        """Call ``on_exhausted`` under the effect mark ``exhausted:{operator_id}``, then clear the retry state.
+
+        The state was stored exhausted before this runs and is cleared only once the mark commits, so the
+        hook runs once, or again after a crash in between: its emission must be idempotent.
+        """
+        context = OperatorContext(
+            session_id=self._session_id,
+            epoch=epoch,
+            store=view,
+            capabilities=capabilities,
+            delta=await self._delta_for(operator, capabilities),
+            effects=self._effect_guard(operator.operator_id, epoch),
+            timers=self._session_timers(epoch),
+            attempt=Attempt(number=attempt, is_last=True),
+        )
+        mark = EffectGuard(
+            self._runtime.store, session_id=self._session_id, operator_id=_EXHAUSTION_MARK_OWNER, epoch=epoch
+        )
+
+        async def collect() -> list[_Emitted]:
+            return [
+                _Emitted(
+                    operator.operator_id,
+                    emission.finalize(retrieved_by=operator.operator_id, at=self._runtime.clock.now()),
+                )
+                async for emission in operator().on_exhausted(context)
+            ]
+
+        try:
+            async with mark.once(operator.operator_id) as acquired:
+                if acquired:
+                    emitted = await asyncio.wait_for(collect(), timeout=self._timeout_for(operator))
+                    await self._merge_emissions(emitted, epoch)
+        except StaleEpochError:
+            raise
+        except Exception:
+            logger.exception(
+                'Exhaustion hook failed; the next resume calls it again',
+                session_id=self._session_id,
+                operator_id=operator.operator_id,
+            )
+            return
+        await self._store_retry_state(operator.operator_id, None, epoch)
+
+    def _session_timers(self, epoch: Epoch) -> SessionTimers:
+        return SessionTimers(self._runtime, session_id=self._session_id, namespace_id=self._namespace_id, epoch=epoch)
+
     def _log_run_failure(self, operator_id: OperatorId, error: Exception, *, attempt: int, retrying: bool) -> None:
-        if retrying:
+        if isinstance(error, RetryLater):
+            logger.info('Operator asked to retry later', operator_id=operator_id, attempt=attempt, retrying=retrying)
+        elif retrying:
             logger.opt(exception=error).warning(
                 'Operator run failed; a retry is scheduled on backoff',
                 operator_id=operator_id,
@@ -1012,6 +1196,8 @@ class Orchestrator:
         # Drain once more: a task can enqueue a final signal right as it is cancelled, and it would
         # otherwise be dropped.
         await self._consume_batch(self._drain_signals(queue), epoch, breaker, retries, running)
+        for operator_id in sorted(running):
+            await self._clear_in_flight(operator_id, epoch)
 
     async def _plan(
         self,
@@ -1031,6 +1217,7 @@ class Orchestrator:
         runnable: list[_Runnable] = []
         not_yet_run: list[type[Operator]] = []
         soonest_due: float | None = None
+        rerun_window_armed = False
         for operator in self._gathering:
             if operator.operator_id in running:
                 continue  # in flight — neither launch a second instance nor count it as pending-unstarted
@@ -1089,12 +1276,14 @@ class Orchestrator:
                 due_at = debounce.due_at(operator.operator_id)
                 if due_at is not None:
                     soonest_due = due_at if soonest_due is None else min(soonest_due, due_at)
+                    rerun_window_armed = True
         next_due_in = None if soonest_due is None else max(0.0, soonest_due - self._runtime.clock.monotonic())
-        return _GatherPlan(runnable, not_yet_run, next_due_in, present_types, available_types)
+        return _GatherPlan(runnable, not_yet_run, next_due_in, rerun_window_armed, present_types, available_types)
 
     async def _record_terminal_retry(self, operator_id: OperatorId, epoch: Epoch) -> None:
         armed = self._armed_retries.pop(operator_id)
         self._failed_attempts.pop(operator_id, None)  # a later data-driven rerun starts a fresh sequence
+        await self._store_retry_state(operator_id, None, epoch)
         logger.opt(exception=armed.error).warning(
             'Operator retry abandoned: the operator lost readiness while its retry was armed',
             session_id=self._session_id,
@@ -1102,7 +1291,8 @@ class Orchestrator:
             attempt=armed.attempt,
         )
         # Advance to what the failed run observed, as any terminal failure does: what merged since is new data.
-        await self._advance_watermark(operator_id, armed.observed_revision, epoch)
+        if armed.observed_revision is not None:
+            await self._advance_watermark(operator_id, armed.observed_revision, epoch)
 
     async def _delta_for(self, operator: type[Operator], capabilities: CapabilityView) -> InvocationDelta:
         return await operator_delta(
@@ -1140,6 +1330,7 @@ class Orchestrator:
         capabilities: CapabilityView,
         queue: asyncio.Queue[_Emitted | _Completed],
         remaining: float,
+        attempt: Attempt | None,
     ) -> None:
         """Run one operator in its fault boundary, queueing each emission and then its completion."""
         aggregation = (
@@ -1166,6 +1357,7 @@ class Orchestrator:
             ),
             aggregation=aggregation,
             is_final=False,
+            attempt=attempt,
         )
         error: Exception | None = None
         started = self._runtime.clock.monotonic()
@@ -1418,7 +1610,7 @@ class Orchestrator:
             operator_id=aggregator.operator_id,
         )
 
-    async def _drain_inbox(self, epoch: Epoch) -> None:
+    async def _drain_inbox(self, epoch: Epoch, retries: DebounceController) -> None:
         # Reclaim first: re-present entries a predecessor claimed but never applied (crash recovery),
         # then consume never-delivered entries. Keyed-merge makes redelivery idempotent.
         entries: list[DeliveredInboxEntry] = [
@@ -1432,7 +1624,16 @@ class Orchestrator:
                 await self._quarantine_inbox_entry(
                     entry.entry_id, reason=entry.error, delivery_count=entry.delivery_count, epoch=epoch
                 )
-        valid = [entry for entry in entries if isinstance(entry, InboxEntry)]
+        valid: list[InboxEntry] = []
+        for entry in entries:
+            if not isinstance(entry, InboxEntry):
+                continue
+            if isinstance(entry.data_point, RetryDue):
+                # The orchestrator's own wake-up, not session data: it is consumed here and never merged.
+                self._accept_retry_due(entry.data_point.value, retries)
+                await self._runtime.inbox.ack(self._session_id, entry.entry_id, epoch=epoch)
+            else:
+                valid.append(entry)
         if len(valid) <= 1:
             # A single entry needs no batch path — and keeps exactly one apply attempt per delivery.
             for entry in valid:

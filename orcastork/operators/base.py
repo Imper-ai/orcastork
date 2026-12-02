@@ -94,3 +94,12 @@ class Operator(ABC):
         leaf type + value); the orchestrator stamps provenance and observation time on write.
         """
         ...
+
+    async def on_exhausted(self, context: OperatorContext) -> AsyncIterator[DataPointEmission]:  # noqa: ARG002
+        """Emit the terminal outcome once ``policy.retry``'s budget is spent; emits nothing by default.
+
+        Its emissions merge like a run's. It runs once, or again after a crash before its effect mark
+        commits, so what it emits must be idempotent.
+        """
+        return
+        yield

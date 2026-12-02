@@ -64,6 +64,7 @@ runtime = build_redis_runtime(redis, state_ttl_ms=172_800_000)
 | `lock:{session}` | The liveness lease (`SET NX PX`) |
 | `complete:{session}` | Completion flag |
 | `wm:{session}` | Per-operator watermarks |
+| `retry:{session}` | Per-operator retry state: failed attempts, owed relaunch, in-flight and exhausted flags |
 | `fx:{session}` | Effect-guard claim/commit marks (`ctx.once`) |
 | `meta:{session}` | Session meta: wall-clock deadline, flow fingerprint |
 | `inbox:{session}` | Mid-session input (a Stream with a consumer group); an entry is deleted once applied or quarantined |

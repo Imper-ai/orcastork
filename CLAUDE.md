@@ -101,6 +101,12 @@ session-scoped `Orchestrator` (supervised by a `SessionOrchestrationManager`) sc
   never defer either — a retry's window IS its backoff. The completion verdict is evaluated once per
   gather pass and shared with `_plan`: abandoning a window and breaking to aggregation must be
   decided against the same view, or a refold is dropped by a pass that then waits instead.
+- **An operator's retry sequence is session state** (`RetryState` via `get_retry_state`/`set_retry_state`),
+  not orchestrator memory: each run of a retry operator writes `in_flight` first, and every stop the
+  orchestrator makes itself (deadline, shutdown) clears it without counting, so a marker a resume finds
+  belongs to a holder that died or lost its lease mid-run, and spends an attempt. A relaunch is armed twice, as a durable
+  `retry:{operator_id}` timer carrying `RetryDue` and as the in-memory window; a `RetryDue` the stored
+  state no longer owes is ignored, never relaunched.
 - **Manager API is flow-based** — `start_session`/`resume`/`deliver` take a `FlowDefinition`
   (`flow.py`); its fingerprint backs resume drift detection. `start_session` on an existing session
   never runs it again: completed is returned as found, live as `RUNNING`, parked/orphaned is resumed.

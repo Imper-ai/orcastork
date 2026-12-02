@@ -14,6 +14,7 @@ from .completion import (
 from .debounce import DEFAULT_DEBOUNCE, DebounceController, rerun_eligible, window_defers_to_finalize
 from .quiescence import is_quiescent, reachable_pending
 from .readiness import ReadinessGap, is_ready, readiness_gap, ready_operators
+from .retry import RetryDue, RetryDueValue
 from .watermark import compute_delta, operator_delta
 
 __all__ = [
@@ -23,6 +24,8 @@ __all__ = [
     'CompletionCondition',
     'DebounceController',
     'ReadinessGap',
+    'RetryDue',
+    'RetryDueValue',
     'TypePresent',
     'all_of',
     'any_of',

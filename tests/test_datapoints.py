@@ -21,6 +21,7 @@ from orcastork.datapoints import (
 )
 from orcastork.datapoints.collection import MergeKind
 from orcastork.exceptions import InvalidDataPointError, UnknownDataPointTypeError
+from orcastork.scheduling import RetryDueValue
 
 from .doubles.datapoints import (
     DEFAULT_OP,
@@ -382,6 +383,8 @@ def _sample_value_for(leaf: type[BaseDataPoint[Any]]) -> Any:
         return {'tags': ['x']}
     if annotation is Any:
         return 'probe'
+    if annotation is RetryDueValue:
+        return RetryDueValue(operator_id=DEFAULT_OP, attempt=1)
     raise AssertionError(f'no sample value defined for leaf value type {annotation!r}')
 
 
