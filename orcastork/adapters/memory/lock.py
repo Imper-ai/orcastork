@@ -8,6 +8,7 @@ TTL expiry is deterministic in tests.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 
 from ...clock import Clock
 from ...exceptions import LockHeldError, StaleEpochError
@@ -34,6 +35,7 @@ class InMemorySessionLock:
         self._clock = clock
         self._ttl = ttl_seconds
         self._sessions: dict[SessionId, _LockState] = {}
+        self._pass_expiries: dict[str, float] = {}
 
     def _state(self, session_id: SessionId) -> _LockState:
         return self._sessions.setdefault(session_id, _LockState())
@@ -80,3 +82,10 @@ class InMemorySessionLock:
 
     async def clear_complete(self, session_id: SessionId) -> None:
         self._state(session_id).complete = False
+
+    async def try_take_pass(self, name: str, ttl: timedelta) -> bool:
+        now = self._clock.monotonic()
+        if now < self._pass_expiries.get(name, now):
+            return False
+        self._pass_expiries[name] = now + ttl.total_seconds()
+        return True

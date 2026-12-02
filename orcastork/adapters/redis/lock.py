@@ -9,6 +9,7 @@ fakeredis time control in tests).
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from redis.asyncio import Redis
@@ -61,6 +62,10 @@ class RedisSessionLock:
     def _complete_key(session_id: SessionId) -> str:
         return f'complete:{session_id}'
 
+    @staticmethod
+    def _pass_key(name: str) -> str:
+        return f'maintenance:{name}'
+
     async def acquire(self, session_id: SessionId) -> Epoch:
         epoch = int(
             await self._redis.eval(
@@ -99,3 +104,6 @@ class RedisSessionLock:
 
     async def clear_complete(self, session_id: SessionId) -> None:
         await self._redis.delete(self._complete_key(session_id))
+
+    async def try_take_pass(self, name: str, ttl: timedelta) -> bool:
+        return bool(await self._redis.set(self._pass_key(name), '1', nx=True, px=ttl // timedelta(milliseconds=1)))

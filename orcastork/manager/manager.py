@@ -118,6 +118,11 @@ class SessionOrchestrationManager:
         # built nothing.
         self._takeover_locks: dict[SessionId, _TakeoverGuardEntry] = {}
 
+    @property
+    def runtime(self) -> OrchestratorRuntime:
+        """The port bundle this manager drives sessions through."""
+        return self._runtime
+
     @asynccontextmanager
     async def _takeover_guard(self, session_id: SessionId) -> AsyncIterator[None]:
         """Serialize this process's takeover attempts for one session, cheapest-check-first.

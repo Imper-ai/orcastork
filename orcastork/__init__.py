@@ -10,3 +10,7 @@ The core is infrastructure- and domain-agnostic: it depends only on a set of
 ``adapters``. It is a library, not a service: an embedding application runs it in its
 own event loop.
 """
+
+from .manager import MaintenanceRunner, SweepHook
+
+__all__ = ['MaintenanceRunner', 'SweepHook']
