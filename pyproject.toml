@@ -96,7 +96,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["orcastork"]
+known-first-party = ["orcastork", "orcastork_lite"]
 
 [tool.ruff.format]
 quote-style = "single"
