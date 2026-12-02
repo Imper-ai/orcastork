@@ -57,7 +57,7 @@ no migration path.
   backoff. Each run of a retry operator is marked in flight first: a later lease holder that finds the
   marker spends an attempt for it, while a stop the orchestrator makes itself (the session deadline, a
   shutdown) clears it without counting.
-- **Breaking: `SessionLock.acquire` takes `namespace_id`, `release` takes `unindex`**, and the
+- **Breaking: `SessionLock.acquire` takes `namespace_id`, `release` takes `unindex` and `reset_resumes`**, and the
   `SessionLock` port requires `find_expired_running`, `record_resume` and `drop_running` (see orphan
   resume, below). A caller of `acquire` passes the session's namespace; a third-party lock adapter keeps
   the running index in its lease operations.
@@ -113,7 +113,8 @@ no migration path.
   in the same atomic step and only for the epoch that entered it, so a superseded run never unindexes its
   successor (Redis: the `running_sessions` sorted set, scored on the server's clock, and the
   `running_session` hash). A run that raises or is cancelled, a pod shutdown included, frees its lease
-  but stays indexed, so it is resumed too. The sweep reads the entries whose lease expired `orphan_grace`
+  but stays indexed, so it is resumed too; a cancelled run's release resets its resume count, since a
+  graceful stop is not a crash. The sweep reads the entries whose lease expired `orphan_grace`
   (one lease renewal interval, 10 s) ago (`SessionLock.find_expired_running`, `RunningSession` in
   `orcastork.ports`): a completed session, or one with no state left, leaves the index, a held one is
   left to its owner, and any other is counted and resumed. The count is a compare-and-increment against

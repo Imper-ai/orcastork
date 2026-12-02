@@ -841,6 +841,20 @@ class LockConformance:
         advance_time(31.0)
         assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, again, 0)]
 
+    async def test_lock_running_a_cancelled_release_keeps_the_entry_and_resets_only_its_own_count(
+        self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
+    ) -> None:
+        stale = await lock.acquire(SID, namespace_id=NAMESPACE)
+        advance_time(31.0)
+        epoch = await lock.acquire(SID, namespace_id=NAMESPACE)
+        await lock.record_resume(SID, epoch=epoch, resume_count=0)
+        await lock.release(SID, epoch=stale, reset_resumes=True)
+        advance_time(31.0)
+        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, epoch, 1)]
+
+        await lock.release(SID, epoch=epoch, reset_resumes=True)
+        assert await lock.find_expired_running(now(), 10) == [RunningSession(SID, NAMESPACE, epoch, 0)]
+
     async def test_lock_running_drop_removes_only_the_epoch_it_names(
         self, lock: SessionLock, advance_time: Callable[[float], None], now: Callable[[], datetime]
     ) -> None:

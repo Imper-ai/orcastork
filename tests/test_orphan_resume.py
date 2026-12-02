@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -13,10 +14,12 @@ from fakeredis.aioredis import FakeRedis
 
 from orcastork.adapters.memory import InMemorySessionLock
 from orcastork.adapters.redis import build_redis_runtime
+from orcastork.datapoints import DataPointEmission
 from orcastork.exceptions import StaleEpochError
 from orcastork.flow import FlowDefinition
-from orcastork.ids import Epoch, NamespaceId, Revision, SessionId
+from orcastork.ids import Epoch, NamespaceId, OperatorId, Revision, SessionId
 from orcastork.manager import MaintenanceRunner, SessionOrchestrationManager
+from orcastork.operators import Operator, OperatorContext, OperatorPolicy
 from orcastork.orchestrator import OrchestratorResult, SessionStatus
 from orcastork.ports import RunningSession
 from orcastork.runtime import OrchestratorRuntime, build_in_memory_runtime
@@ -275,3 +278,44 @@ async def test_a_session_completed_after_the_index_read_leaves_the_index(fake_cl
     assert resumed == 0
     assert lock.recorded_resumes == 0
     assert await lock.find_expired_running(fake_clock.now(), 10) == []
+
+
+async def test_a_run_cancelled_on_every_resume_is_not_capped(fake_clock: FakeClock) -> None:
+    runtime = build_in_memory_runtime(fake_clock)
+    manager = SessionOrchestrationManager(runtime)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    class _Waits(Operator):
+        policy = OperatorPolicy(rerun_on_new_data=False)
+        depends_on = frozenset({EmailDataPoint})
+        produces = frozenset({RiskDataPoint})
+
+        async def run(self, _ctx: OperatorContext) -> AsyncIterator[DataPointEmission]:
+            started.set()
+            await finish.wait()
+            yield RiskDataPoint.emit(0.5)
+
+    _Waits.operator_id = OperatorId('waits')
+    flow = FlowDefinition(name='orph-waiting-flow', operators=(_Waits,))
+    await _run_died_mid_run(runtime)
+
+    # Each resume is stopped by a graceful shutdown of its pod.
+    for _ in range(3):
+        fake_clock.advance(PAST_TTL_AND_GRACE)
+        started.clear()
+        sweep = asyncio.create_task(
+            manager.resume_orphans(now=fake_clock.now(), limit=10, flow_for=lambda _session_id: flow)
+        )
+        await asyncio.wait_for(started.wait(), 5)
+        sweep.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sweep
+
+    finish.set()
+    fake_clock.advance(PAST_TTL_AND_GRACE)
+    with capture_logs('ERROR') as records:
+        resumed = await manager.resume_orphans(now=fake_clock.now(), limit=10, flow_for=lambda _session_id: flow)
+
+    assert resumed == 1
+    assert await runtime.lock.is_complete(SID)
+    assert records == []

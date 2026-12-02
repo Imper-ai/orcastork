@@ -1035,11 +1035,13 @@ async def test_mgr_backstop_respawns_on_straggler_landing_in_check_release_gap(f
     real_release = runtime.lock.release
     injected = {'done': False}
 
-    async def release_with_straggler(session_id: SessionId, *, epoch: Epoch, unindex: bool = False) -> None:
+    async def release_with_straggler(
+        session_id: SessionId, *, epoch: Epoch, unindex: bool = False, reset_resumes: bool = False
+    ) -> None:
         if session_id == sid and not injected['done']:
             injected['done'] = True
             await runtime.inbox.append(sid, work_email('late@work.example'))
-        await real_release(session_id, epoch=epoch, unindex=unindex)
+        await real_release(session_id, epoch=epoch, unindex=unindex, reset_resumes=reset_resumes)
 
     runtime.lock.release = release_with_straggler  # type: ignore[method-assign]
 

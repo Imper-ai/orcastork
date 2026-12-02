@@ -83,12 +83,17 @@ class InMemorySessionLock:
         if entry is not None:
             entry.expires_at = self._lease_expiry()
 
-    async def release(self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False) -> None:
+    async def release(
+        self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False, reset_resumes: bool = False
+    ) -> None:
         state = self._state(session_id)
         if state.lease is not None and state.lease.epoch == epoch:
             state.lease = None
         if unindex:
             self._unindex(session_id, epoch)
+        entry = self._running.get(session_id)
+        if reset_resumes and entry is not None and entry.epoch == epoch:
+            entry.resume_count = 0
 
     async def current_epoch(self, session_id: SessionId) -> Epoch:
         return Epoch(self._state(session_id).epoch_counter)

@@ -10,8 +10,9 @@ The lease scripts keep the running index: ``running_sessions``, a sorted set sco
 in Unix milliseconds on the server's clock, the clock the ``PX`` lease itself expires on, and
 ``running_session``, which maps each session to ``<epoch>|<resume count>|<namespace>``. Acquire enters the
 session, keeping its resume count; renew moves its score; a parking release and the completion mark remove it,
-only when the stored epoch is theirs. Neither key expires: an entry leaves on park or completion, or through
-``drop_running`` once its session completed or its state expired.
+and a cancelled run's release resets its count, each only when the stored epoch is theirs. Neither key expires:
+an entry leaves on park or completion, or through ``drop_running`` once its session completed or its state
+expired.
 """
 
 from __future__ import annotations
@@ -79,13 +80,20 @@ redis.call('ZADD', KEYS[2], 'XX', lease_expiry(), ARGV[3])
 return 1
 """
 )
-# KEYS = lock, index, entries; ARGV = epoch, session_id, '1' to unindex (a park). A parked run whose lease already
-# lapsed still unindexes: no successor acquired, or the stored epoch would be the successor's.
+# KEYS = lock, index, entries; ARGV = epoch, session_id, '1' to unindex (a park), '1' to reset the resume count (a
+# cancellation). A run whose lease already lapsed still does both: no successor acquired, or the stored epoch would
+# be the successor's.
 _RELEASE = (
     _UNINDEX
     + """
 if redis.call('GET', KEYS[1]) == ARGV[1] then redis.call('DEL', KEYS[1]) end
-if ARGV[3] == '1' then unindex(KEYS[2], KEYS[3], ARGV[2], ARGV[1]) end
+if ARGV[3] == '1' then
+  unindex(KEYS[2], KEYS[3], ARGV[2], ARGV[1])
+elseif ARGV[4] == '1' then
+  local stored = redis.call('HGET', KEYS[3], ARGV[2])
+  local epoch, namespace = string.match(stored or '', '^(%d+)|%d+|(.*)$')
+  if epoch == ARGV[1] then redis.call('HSET', KEYS[3], ARGV[2], epoch .. '|0|' .. namespace) end
+end
 return 1
 """
 )
@@ -178,7 +186,9 @@ class RedisSessionLock:
         if not extended:
             raise StaleEpochError(f'epoch {epoch} does not hold the lock for session {session_id}')
 
-    async def release(self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False) -> None:
+    async def release(
+        self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False, reset_resumes: bool = False
+    ) -> None:
         await self._redis.eval(
             _RELEASE,
             3,
@@ -188,6 +198,7 @@ class RedisSessionLock:
             str(int(epoch)),
             session_id,
             '1' if unindex else '0',
+            '1' if reset_resumes else '0',
         )
 
     async def current_epoch(self, session_id: SessionId) -> Epoch:

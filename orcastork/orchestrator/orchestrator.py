@@ -346,8 +346,10 @@ class Orchestrator:
         )
         self._audit_cipher = await self._resolve_audit_cipher()
         # Only a park leaves the running index on release: a run that raised or was cancelled stays indexed, so the
-        # sweep resumes it once its lease expires.
+        # sweep resumes it once its lease expires. A cancellation is a graceful stop, not a crash, so it does not
+        # count toward the resume cap.
         parked_cleanly = False
+        cancelled = False
         flushed = False  # set once the loop's own flush ran, so the finally-flush stays a crash-path backstop
         try:
             await self._exclude_unpermitted_operators()
@@ -491,6 +493,9 @@ class Orchestrator:
             self._count_session(SessionStatus.SUPERSEDED, span)
             result = OrchestratorResult(SessionStatus.SUPERSEDED, epoch, dict(self._runs), tuple(self._dead_letters))
             return result
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             # Always release the epoch, even if a flush raises — a held epoch would otherwise block
             # recovery until the lease TTL expired. The loop flushes the write-behind archive itself on
@@ -510,7 +515,9 @@ class Orchestrator:
                 if not flushed:
                     await self._bounded_tail_step(self._flush_write_behind(), 'write-behind flush (backstop)')
             finally:
-                await self._runtime.lock.release(self._session_id, epoch=epoch, unindex=parked_cleanly)
+                await self._runtime.lock.release(
+                    self._session_id, epoch=epoch, unindex=parked_cleanly, reset_resumes=cancelled
+                )
 
     async def _append_coalesced_audits(self, epoch: Epoch) -> None:
         """One row per type per reason, carrying how many merges it stood in for.

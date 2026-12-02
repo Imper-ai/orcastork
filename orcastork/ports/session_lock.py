@@ -37,10 +37,14 @@ class SessionLock(Protocol):
         """Extend the lease TTL while held (epoch must be current), and move the index entry's expiry with it."""
         ...
 
-    async def release(self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False) -> None:
+    async def release(
+        self, session_id: SessionId, *, epoch: Epoch, unindex: bool = False, reset_resumes: bool = False
+    ) -> None:
         """Release the lock for reuse (epoch must be current).
 
-        With ``unindex`` (the run parked), also remove the session from the running index if ``epoch`` indexed it.
+        If ``epoch`` indexed the session, ``unindex`` (the run parked) removes it from the running index, and
+        ``reset_resumes`` (the run was cancelled, a graceful stop rather than a crash) keeps it with its resume
+        count back at 0.
         """
         ...
 
